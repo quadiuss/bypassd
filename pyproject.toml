@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bypassd"
+version = "0.2.0"
+description = "Run any Linux program so that SNI-filtered sites work for it, without a VPN (rootless network namespace + per-site TLS split)"
+readme = "USAGE.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []  # standard library only; needs the system tools listed below
+keywords = ["sni", "censorship", "dpi", "network-namespace", "proxy", "steam"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Internet :: Proxy Servers",
+]
+# Runtime system tools (not Python packages): pasta (passt), nftables, util-linux (unshare),
+# openssl, bash. Optional: tor (for --tor), nss (certutil, for trust-browser), flatpak.
+
+[project.scripts]
+bypass = "bypassd.cli:main"
+
+[tool.setuptools]
+packages = ["bypassd"]
+
+[tool.setuptools.package-data]
+bypassd = ["defaults.json", "README.md", "COVERAGE.md"]

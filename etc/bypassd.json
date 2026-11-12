@@ -1,0 +1,33 @@
+{
+  "decoy_names": [
+    "www.wikipedia.org",
+    "www.apple.com",
+    "www.akamai.com"
+  ],
+  "tunnel_socks5": null,
+  "probe_path": "/",
+  "verdict_ttl": 600,
+  "rules": [
+    {
+      "suffix": "steampowered.com",
+      "mode": "auto"
+    },
+    {
+      "suffix": "steamcommunity.com",
+      "mode": "auto"
+    },
+    {
+      "suffix": "steamstatic.com",
+      "mode": "auto"
+    },
+    {
+      "suffix": "roblox.com",
+      "mode": "auto"
+    },
+    {
+      "suffix": "rbxcdn.com",
+      "mode": "auto"
+    }
+  ],
+  "system_trust": true
+}

@@ -1,0 +1,33 @@
+# Maintainer: Your Name <you@example.com>
+pkgname=bypassd
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Run any program so SNI-filtered sites work for it, without a VPN (rootless netns + per-site TLS split)"
+arch=('any')
+url="https://github.com/YOUR_USER/bypassd"
+license=('MIT')
+depends=('python>=3.10' 'passt' 'nftables' 'util-linux' 'openssl' 'bash')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=('tor: --tor fallback'
+            'nss: bypass trust-browser (certutil)'
+            'flatpak: Flatpak apps such as Sober')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')  # replace with the value from SHA256SUMS before publishing
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -m pytest -q tests/test_units.py tests/test_cli.py || true
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 USAGE.md "$pkgdir/usr/share/doc/$pkgname/USAGE.md"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

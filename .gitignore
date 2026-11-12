@@ -1,0 +1,36 @@
+# Only the bypassd project is meant for version control. Everything below is
+# local: old experiments, generated keys and certificates, logs, browser profiles.
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+*.key
+*.key.*
+*.pem
+*.log
+*.png
+ca/
+leaf-certs/
+pki/
+.verify/
+.verify*.sh
+spike/
+packaging/
+package/
+mitmproxy.py
+proxy.log
+etc/config.json
+with-proxy.sh
+launch-steam.sh
+setup-zen-bypass.sh
+undo-zen-bypass.sh
+uninstall-bypass.sh
+sni-bypass-ctl
+PLAN.md
+SPIKE-netns.md
+old-README.md
+CLAUDE.md
+.claude/

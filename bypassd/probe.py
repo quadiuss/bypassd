@@ -1,0 +1,284 @@
+"""Runtime reachability probes, per host. Decides which mode actually works.
+
+A candidate counts as working only if (a) the TLS handshake completes with the
+given SNI and (b) an HTTP request for the host returns a 2xx or 3xx status.
+A completed handshake alone is not enough: an edge can accept a decoy SNI and
+still answer 403 for the real Host.
+"""
+import json
+import os
+import socket
+import ssl
+import struct
+import threading
+import time
+
+SO_MARK = 36
+
+
+def _mark(s, mark):
+    try:
+        s.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
+    except OSError:
+        pass
+    return s
+
+
+def http_ok(ip, port, sni, host, path="/", timeout=5, mark=1):
+    """True if TLS(sni) to ip completes and GET path with Host:host returns 2xx/3xx."""
+    raw = _mark(socket.socket(socket.AF_INET, socket.SOCK_STREAM), mark)
+    raw.settimeout(timeout)
+    try:
+        raw.connect((ip, port))
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False          # we test reachability, the app verifies the cert
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(raw, server_hostname=sni)
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: bypassd-probe\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        line = s.recv(256).split(b"\r\n")[0].decode("latin1", "replace")
+        s.close()
+        parts = line.split()
+        return len(parts) >= 2 and parts[1].isdigit() and 200 <= int(parts[1]) < 400
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- split (desync) strategies
+#
+# A DPI box that resets or intercepts a TLS connection often inspects only the first packet or
+# the first TLS record. Splitting the ClientHello changes what it sees. The server reassembles
+# the bytes, so the TLS session is the real one, with the real certificate.
+SPLIT_STRATEGIES = ("plain", "tcp1", "tls1", "tlssni", "bytewise", "bytewise_slow")
+# Covers the TLS record header, handshake header, version and random (43 bytes). Measured inside
+# the namespace: shorter heads fail, and 43 bytes with 10 ms pauses works reliably (pasta merges
+# writes that arrive closer together than that).
+BYTEWISE_HEAD = 43
+
+
+def _split_record(rec, at):
+    """Split one TLS record into two valid records at payload offset `at`."""
+    typ, ver = rec[0], rec[1:3]
+    payload = rec[5:5 + struct.unpack("!H", rec[3:5])[0]]
+    a, b = payload[:at], payload[at:]
+    return (bytes([typ]) + ver + struct.pack("!H", len(a)) + a,
+            bytes([typ]) + ver + struct.pack("!H", len(b)) + b)
+
+
+def split_hello(hello, host, strategy):
+    """Chunks to send the client's ClientHello in, for one strategy. Falls back to a TCP split."""
+    if strategy == "plain":
+        return [hello]
+    if strategy in ("bytewise", "bytewise_slow"):
+        # The first BYTEWISE_HEAD bytes one per write (each becomes its own TCP segment, so the
+        # inspection box never sees the start of the handshake in one piece); the rest in one write.
+        head = [hello[i:i + 1] for i in range(min(BYTEWISE_HEAD, len(hello)))]
+        return head + [hello[BYTEWISE_HEAD:]] if len(hello) > BYTEWISE_HEAD else head
+    tcp1 = [hello[:1], hello[1:]]
+    if strategy == "tcp1" or hello[:1] != b"\x16" or len(hello) < 6:
+        return tcp1
+    if struct.unpack("!H", hello[3:5])[0] != len(hello) - 5:
+        return tcp1                      # more than one record: keep it simple
+    if strategy == "tls1":
+        at = 1
+    elif strategy == "tlssni":
+        pos = hello.find(host.encode())
+        if pos < 6:
+            return tcp1
+        at = pos - 5
+    else:
+        return tcp1
+    return list(_split_record(hello, at))
+
+
+def gap_for(strategy):
+    """Pause between split writes: long enough that each write stays its own segment through the
+    namespace bridge (pasta merges closer writes). The needed pause differs by host, so there is
+    a fast and a slow variant; the probe picks whichever works."""
+    return {"bytewise": 0.01, "bytewise_slow": 0.03}.get(strategy, 0.05)
+
+
+def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=False):
+    """Does a verified TLS session to `host` at `ip` complete, with the ClientHello sent per
+    `strategy`, and does GET `path` answer? The certificate MUST verify for `host`: a network
+    that substitutes its own certificate fails here.
+
+    any_status=False  the answer must be 2xx/3xx (proves the content is served)
+    any_status=True   any HTTP status counts (proves the path is not blocked: a real server
+                      answered over a verified session; a 403 for "/" is still reachable)
+    """
+    raw = _mark(socket.socket(socket.AF_INET, socket.SOCK_STREAM), 1)
+    raw.settimeout(timeout)
+    try:
+        raw.connect((ip, 443))
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        ctx = ssl.create_default_context()
+        inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        obj = ctx.wrap_bio(inc, out, server_side=False, server_hostname=host)
+        try:
+            obj.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        hello = out.read()
+        chunks = split_hello(hello, host, strategy)
+        for chunk in chunks:
+            raw.sendall(chunk)
+            if len(chunks) > 1:
+                time.sleep(gap_for(strategy))
+        while True:
+            try:
+                obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                data = raw.recv(65536)
+                if not data:
+                    return False
+                inc.write(data)
+                pending = out.read()
+                if pending:
+                    raw.sendall(pending)
+        obj.write(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: bypassd-probe\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        raw.sendall(out.read())
+        line = b""
+        while b"\r\n" not in line:
+            try:
+                chunk = obj.read(256)
+            except ssl.SSLWantReadError:
+                data = raw.recv(65536)
+                if not data:
+                    break
+                inc.write(data)
+                continue
+            if not chunk:
+                break
+            line += chunk
+        parts = line.split(b"\r\n")[0].decode("latin1", "replace").split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            return False
+        code = int(parts[1])
+        return 100 <= code < 600 if any_status else 200 <= code < 400
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
+def _socks_connect(socks, host, port, timeout):
+    """Open a SOCKS5 CONNECT by domain name (the exit resolves the name, not us)."""
+    from .socks5 import connect
+    phost, pport = socks.rsplit(":", 1)
+    return connect(phost, int(pport), host, port, timeout=timeout)
+
+
+def http_ok_socks(socks, host, path="/", timeout=20):
+    """True if TLS(host) through a SOCKS5 exit completes and GET path returns 2xx/3xx.
+
+    This is the same test as http_ok, but the connection goes through a tunnel tier.
+    """
+    try:
+        raw = _socks_connect(socks, host, 443, timeout)
+    except OSError:
+        return False
+    try:
+        raw.settimeout(timeout)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(raw, server_hostname=host)
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: bypassd-probe\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        line = s.recv(256).split(b"\r\n")[0].decode("latin1", "replace")
+        s.close()
+        parts = line.split()
+        return len(parts) >= 2 and parts[1].isdigit() and 200 <= int(parts[1]) < 400
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
+def v4_addresses(host, first_ip=None):
+    """First IP (the one the client resolved) followed by all other A records."""
+    ips = [first_ip] if first_ip and ":" not in first_ip else []
+    try:
+        for a in socket.gethostbyname_ex(host)[2]:
+            if a not in ips:
+                ips.append(a)
+    except OSError:
+        pass
+    return ips
+
+
+class Cache:
+    """Verdicts persisted to disk. Entries expire, because CDN mappings move."""
+
+    def __init__(self, path, ttl=600):
+        self.path, self.ttl = path, ttl
+        self.data = {}
+        try:
+            with open(path) as fh:
+                self.data = json.load(fh)
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, key):
+        e = self.data.get(key)
+        if e and time.time() - e["t"] < e.get("ttl", self.ttl):
+            return e["v"]
+        return None
+
+    def put(self, key, value, ttl=None):
+        entry = {"t": time.time(), "v": value}
+        if ttl is not None:
+            entry["ttl"] = ttl
+        self.data[key] = entry
+        self._save()
+
+    def delete(self, key):
+        if self.data.pop(key, None) is not None:
+            self._save()
+
+    def _save(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(self.data, fh)
+        os.replace(tmp, self.path)
+
+
+def direct_status(ip, port, host, timeout=6, mark=1):
+    """Can this host be reached directly with a certificate the public roots accept?
+
+    "ok"          handshake verified
+    "blocked"     reset / EOF / timeout before or during the handshake
+    "intercepted" a certificate that does not verify (e.g. the network's own inspection CA)
+    """
+    raw = _mark(socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM), mark)
+    raw.settimeout(timeout)
+    try:
+        raw.connect((ip, port))
+        ctx = ssl.create_default_context()
+        s = ctx.wrap_socket(raw, server_hostname=host)
+        s.close()
+        return "ok"
+    except ssl.SSLCertVerificationError:
+        return "intercepted"
+    except (OSError, ssl.SSLError):
+        return "blocked"
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
