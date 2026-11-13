@@ -46,3 +46,43 @@ jobs:
           $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
           $log
           if (-not ($log -match 'example.com:443')) { Write-Output "proxy did not see the request"; exit 1 }
+      - name: Force the split for example.com (the CI network blocks nothing)
+        run: bypass block example.com --split
+      - name: Live - real Chrome, flag mode, split
+        shell: pwsh
+        run: |
+          bypass chrome --headless=new --disable-gpu --no-first-run --dump-dom https://example.com/ | Select-String -SimpleMatch "Example Domain"
+          if (-not $?) { Write-Output "Chrome did not load the page"; exit 1 }
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
+          $log
+          if (-not ($log -match 'example.com:443 -> split')) { Write-Output "Chrome traffic did not take the split path"; exit 1 }
+      - name: Live - real Firefox, Windows proxy setting, split
+        shell: pwsh
+        run: |
+          $shot = "$env:RUNNER_TEMP\ff.png"
+          bypass firefox --headless --no-remote --screenshot $shot https://example.com/
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
+          $log
+          if (-not (Test-Path $shot)) { Write-Output "no screenshot"; exit 1 }
+          if (-not ($log -match 'example.com:443 -> split')) { Write-Output "Firefox traffic did not take the split path"; exit 1 }
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }
+      - name: Live - real Steam client through bypass steam
+        shell: pwsh
+        run: |
+          choco install steam -y --no-progress | Out-Null
+          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList 'steam','-silent' -RedirectStandardError "$env:RUNNER_TEMP\steam-bypass.err"
+          Start-Sleep -Seconds 150
+          $logfile = Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt"
+          $log = Get-Content $logfile
+          $log | Select-Object -First 40
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          Write-Output "during Steam: ProxyEnable=$($k.ProxyEnable) ProxyServer=$($k.ProxyServer)"
+          Get-Process steam*, steamwebhelper* -ErrorAction SilentlyContinue | Format-Table Name, Id
+          Stop-Process -Name steamwebhelper, steam -Force -ErrorAction SilentlyContinue
+          $p.WaitForExit(60000) | Out-Null
+          Get-Content "$env:RUNNER_TEMP\steam-bypass.err"
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          Write-Output "after Steam: ProxyEnable=$($k.ProxyEnable)"
+          if (-not ($log -match '(steampowered|steamstatic|steamcontent|steamserver)\.[a-z]+:443 ->')) { Write-Output "Steam traffic did not reach the proxy"; exit 1 }
+          if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }

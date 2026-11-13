@@ -35,7 +35,7 @@ DEFAULTS = {
     "tunnel_socks5": None,       # Tor SOCKS5 exit, host:port
     "probe_path": "/",
     "verdict_ttl": 600,
-    "rules": [],                 # [{"suffix": "...", "mode": "auto|passthrough|decoy|tunnel"}]
+    "rules": [],                 # [{"suffix": "...", "mode": "auto|passthrough|split|decoy|tunnel"}]
 }
 
 
@@ -166,6 +166,10 @@ class Policy:
                     if self.probe(ip, 443, name, host, self.cfg["probe_path"]):
                         return Decision("decoy", ip, name, "rule")
             return Decision("unreachable", reason="rule=decoy but no decoy candidate works")
+        if mode == "split":
+            # Always send the ClientHello split (no probing): for sites known to need it, and
+            # for testing the split path on networks that block nothing.
+            return Decision("split", dst_ip, None, "rule", via=self.cfg.get("split_strategy", "head8"))
         if mode == "tunnel":
             t = tiers(self.cfg)
             if not t:

@@ -392,3 +392,11 @@ def test_spliced_connection_survives_idle_client():
     a1.close()                              # app closes: the end is passed on
     assert b2.recv(64) == b""
     t.join(2)
+
+
+def test_explicit_split_rule(tmp_path):
+    cfg = {"decoy_names": [], "rules": [{"suffix": "example.com", "mode": "split"}],
+           "probe_path": "/", "verdict_ttl": 600}
+    p = Policy(cfg, str(tmp_path / "v.json"), split_probe=lambda *a: pytest.fail("no probing"))
+    d = p.decide("www.example.com", "93.184.215.14")
+    assert (d.mode, d.ip, d.via) == ("split", "93.184.215.14", "head8")

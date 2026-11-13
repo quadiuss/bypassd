@@ -673,7 +673,8 @@ Everyday:
 Blocked sites:
   bypass check <host>...             show whether a site is blocked and what will be used
   bypass hosts                       list the sites the bypass handles
-  bypass block <domain> [--tunnel]   add a site (and its subdomains)
+  bypass block <domain> [--tunnel|--split]  add a site (and its subdomains);
+                                     --split always splits, --tunnel always uses Tor
   bypass unblock <domain>            remove a site
 
 Apps:
@@ -791,7 +792,8 @@ def cmd_block(args):
     path = default_config(args.config)
     cfg = raw_config(path)
     d = _norm_domain(args.domain)
-    mode = "tunnel" if args.tunnel else "decoy" if args.decoy else "auto"
+    mode = ("tunnel" if args.tunnel else "decoy" if args.decoy
+            else "split" if getattr(args, "split", False) else "auto")
     cfg["rules"] = [r for r in cfg.get("rules", []) if r["suffix"] != d] + [{"suffix": d, "mode": mode}]
     save_config(path, cfg)
     print(f"Added {d} (and its subdomains), mode {mode}.")
@@ -1048,6 +1050,7 @@ def build_parser():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--tunnel", action="store_true")
     g.add_argument("--decoy", action="store_true")
+    g.add_argument("--split", action="store_true")
     p.set_defaults(fn=cmd_block)
     p = sub.add_parser("unblock"); p.add_argument("domain"); p.set_defaults(fn=cmd_unblock)
     p = sub.add_parser("apps"); p.set_defaults(fn=cmd_apps)
