@@ -86,3 +86,35 @@ jobs:
           Write-Output "after Steam: ProxyEnable=$($k.ProxyEnable)"
           if (-not ($log -match '(steampowered|steamstatic|steamcontent|steamserver)\.[a-z]+:443 ->')) { Write-Output "Steam traffic did not reach the proxy"; exit 1 }
           if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }
+      - name: Live - real Roblox installer and player through bypass
+        shell: pwsh
+        run: |
+          $inst = "$env:RUNNER_TEMP\RobloxPlayerInstaller.exe"
+          Invoke-WebRequest -UseBasicParsing https://www.roblox.com/download/client -OutFile $inst
+          $state = "$env:LOCALAPPDATA\bypassd"
+          # 1) the installer, through the Windows proxy setting
+          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList '--system', $inst
+          for ($i = 0; $i -lt 36 -and -not (Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue); $i++) { Start-Sleep 5 }
+          Start-Sleep 20
+          $log1 = Get-Content (Get-Content "$state\last-run.txt")
+          Get-Process Roblox* -ErrorAction SilentlyContinue | Format-Table Name, Id
+          Stop-Process -Name RobloxPlayerInstaller, RobloxPlayerBeta, RobloxCrashHandler -Force -ErrorAction SilentlyContinue
+          $p.WaitForExit(60000) | Out-Null
+          $log1 | Select-String 'roblox|rbxcdn' | Select-Object -First 15
+          Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue | Select-Object FullName
+          # 2) the installed player, through the preset
+          bypass doctor
+          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList 'roblox'
+          Start-Sleep 60
+          $log2 = Get-Content (Get-Content "$state\last-run.txt")
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          Write-Output "during Roblox: ProxyEnable=$($k.ProxyEnable) ProxyServer=$($k.ProxyServer)"
+          Get-Process Roblox* -ErrorAction SilentlyContinue | Format-Table Name, Id
+          Stop-Process -Name RobloxPlayerBeta, RobloxCrashHandler -Force -ErrorAction SilentlyContinue
+          $p.WaitForExit(60000) | Out-Null
+          $log2 | Select-String 'roblox|rbxcdn' | Select-Object -First 25
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          Write-Output "after Roblox: ProxyEnable=$($k.ProxyEnable)"
+          if (-not ($log1 -match '(roblox|rbxcdn)\.com:443 ->')) { Write-Output "installer traffic did not reach the proxy"; exit 1 }
+          if (-not ($log2 -match 'roblox\.com:443 ->')) { Write-Output "Roblox player traffic did not reach the proxy"; exit 1 }
+          if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }
