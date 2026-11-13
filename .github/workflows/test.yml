@@ -1,0 +1,48 @@
+name: tests
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pytest
+      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pytest .
+      - name: Unit tests (fake registry)
+        run: python -m pytest -q tests/test_windows.py
+      - name: bypass help / doctor
+        run: |
+          bypass help
+          bypass doctor
+      - name: Live - env mode (curl uses HTTPS_PROXY)
+        shell: pwsh
+        run: |
+          bypass -v curl.exe -s -o NUL -w "%{http_code}`n" https://example.com/
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Live - system mode (Windows proxy setting is used, then restored)
+        shell: pwsh
+        run: |
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          $before = (Get-ItemProperty $key).ProxyEnable
+          $probe = '$k = Get-ItemProperty ''' + $key + '''; Write-Output "during: $($k.ProxyEnable) $($k.ProxyServer)"; ' +
+                   '$r = Invoke-WebRequest -UseBasicParsing https://example.com/ -Proxy ([System.Net.WebRequest]::GetSystemWebProxy().GetProxy(''https://example.com/'')); ' +
+                   'Write-Output "status: $($r.StatusCode)"; if ($r.StatusCode -ne 200) { exit 1 }'
+          bypass --system powershell.exe -NoProfile -Command $probe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $after = (Get-ItemProperty $key).ProxyEnable
+          Write-Output "ProxyEnable before=$before after=$after"
+          if ($before -ne $after) { exit 1 }
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
+          $log
+          if (-not ($log -match 'example.com:443')) { Write-Output "proxy did not see the request"; exit 1 }

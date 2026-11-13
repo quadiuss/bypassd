@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 
+from . import hostdial, winlaunch
 from .ca import build_bundle, init_ca
 from .policy import Policy, load_config
 
@@ -40,12 +41,19 @@ TOR_PORT = 9050
 # ---------------------------------------------------------------------------- paths
 
 
+IS_WINDOWS = sys.platform == "win32"
+
+
 def state_dir():
+    if IS_WINDOWS:
+        return winlaunch.state_dir()
     return os.environ.get("BYPASSD_STATE") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "bypassd")
 
 
 def user_config_path():
+    if IS_WINDOWS:
+        return winlaunch.config_path()
     return os.environ.get("BYPASSD_CONFIG") or os.path.join(
         os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "bypassd", "config.json")
 
@@ -77,7 +85,7 @@ def default_config(path):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(defaults_path()) as fh:
             base = json.load(fh)
-        base.setdefault("apps", copy.deepcopy(DEFAULT_APPS))
+        base.setdefault("apps", winlaunch.default_apps() if IS_WINDOWS else copy.deepcopy(DEFAULT_APPS))
         save_config(p, base)
     return p
 
@@ -176,7 +184,7 @@ nft add rule inet bypassd out meta mark 1 accept 2>/dev/null
 nft add rule inet bypassd out tcp dport 443 redirect to :{port} 2>/dev/null
 {udp_block}
 {pre}
-PYTHONPATH={root} {python} -m bypassd.proxy --config {config} --state {state} --port {port} {proxy_log} &
+BYPASSD_HOSTDIAL={hostdial} PYTHONPATH={root} {python} -m bypassd.proxy --config {config} --state {state} --port {port} {proxy_log} &
 for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && break; sleep 0.05; done
 # Fail closed: a program must never run unproxied because its proxy did not start.
 if ! (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then
@@ -385,7 +393,14 @@ def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=Non
     port = free_port()
     fd_ns, nsfile = tempfile.mkstemp(prefix="bypassd-ns-", dir=sd)
     os.close(fd_ns)
-    script = RUN_SH.format(port=port, root=shlex.quote(ROOT), python=shlex.quote(sys.executable), config=shlex.quote(cfg_path),
+    # Host-side dialer for split connections (see hostdial.py): private dir, removed at exit.
+    dial_dir = tempfile.mkdtemp(prefix="bypassd-dial-", dir=sd)
+    dial_sock = os.path.join(dial_dir, "s")
+    try:
+        dial_srv = hostdial.serve(dial_sock)
+    except OSError:
+        dial_srv, dial_sock = None, ""
+    script = RUN_SH.format(port=port, root=shlex.quote(ROOT), hostdial=shlex.quote(dial_sock), python=shlex.quote(sys.executable), config=shlex.quote(cfg_path),
                            proxy_log_file=shlex.quote(log_path or "/dev/null"),
                            state=shlex.quote(sd), system_trust=st, udp_block=udp,
                            trust_env=trust_env, proxy_log=proxy_log, nsfile=shlex.quote(nsfile),
@@ -418,6 +433,9 @@ def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=Non
         _stop_namespace(nsfile, grace=3)   # nothing from this run may outlive it
         for sg, h in old_handlers.items():
             signal.signal(sg, h)
+        if dial_srv is not None:
+            dial_srv.close()
+        shutil.rmtree(dial_dir, ignore_errors=True)
         for f in (path, nsfile):
             try:
                 os.unlink(f)
@@ -584,7 +602,11 @@ def browser_preflight(cmd, cfg):
                   "without certificate warnings.", file=sys.stderr)
 
 
-def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None):
+def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None, system=False):
+    if IS_WINDOWS:
+        use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
+        return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
+                             verbose=verbose, label=label, force_system=system)
     cfg = raw_config(cfg_path)
     if all_rule_domains(cfg):
         ensure_ca(cfg, state_dir(), quiet=True)
@@ -675,8 +697,36 @@ Files: config {cfg}
 """
 
 
+HELP_WINDOWS = """\
+bypass - run programs so that blocked sites work, without a VPN (Windows)
+
+Everyday:
+  bypass roblox                      Roblox (through Bloxstrap if you have it)
+  bypass steam                       Steam (exit Steam first: Steam menu > Exit)
+  bypass chrome / msedge / firefox   a browser (close it first)
+  bypass <program.exe> [args...]     any program
+  bypass on                          turn the bypass on for every program that follows the
+                                     Windows proxy setting, until you press Ctrl-C
+  bypass off                         undo the proxy setting if a run was killed
+  add --tor to any of these          also use a private Tor exit for sites nothing else reaches
+
+Blocked sites:
+  bypass check <host>...             show whether a site is blocked and what will be used
+  bypass hosts | block <domain> | unblock <domain>
+
+Apps:
+  bypass apps | add-app <name> -- <program...> | remove-app <name>
+
+Other:
+  bypass doctor                      check the setup
+  Options before the program:  -v (log live)  --tor  --system (use the Windows proxy setting)
+Files: config {cfg}
+       state  {state}
+"""
+
+
 def cmd_help(_args=None):
-    print(HELP.format(cfg=user_config_path(), state=state_dir()))
+    print((HELP_WINDOWS if IS_WINDOWS else HELP).format(cfg=user_config_path(), state=state_dir()))
     return 0
 
 
@@ -972,6 +1022,9 @@ SUBCOMMANDS = {"help", "init", "check", "probe", "hosts", "block", "unblock", "a
                "selftest", "run"}
 
 
+LINUX_ONLY = {"init", "desktop", "trust-browser", "untrust-browser", "nss-trust", "selftest", "run"}
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="bypass", add_help=False)
     ap.add_argument("--config", default=None)
@@ -1020,7 +1073,7 @@ def build_parser():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # leading options shared by the friendly launcher
-    verbose, tor, config = False, None, None
+    verbose, tor, config, system = False, None, None, False
     while argv and argv[0].startswith("-") and argv[0] != "--":
         a = argv.pop(0)
         if a in ("-v", "--verbose"):
@@ -1029,6 +1082,8 @@ def main(argv=None):
             tor = True
         elif a == "--no-tor":
             tor = False
+        elif a == "--system":
+            system = True
         elif a == "--config" and argv:
             config = argv.pop(0)
         elif a.startswith("--config="):
@@ -1041,6 +1096,17 @@ def main(argv=None):
         return cmd_help()
 
     head = argv[0]
+    if IS_WINDOWS:
+        if head == "on":
+            return winlaunch.run([], effective_config(load_config(default_config(config))), tor=bool(tor),
+                                 verbose=verbose, hold=True)
+        if head == "off":
+            return winlaunch.turn_off()
+        if head == "doctor":
+            return winlaunch.doctor(default_config(config))
+        if head in LINUX_ONLY:
+            print(f"bypass: '{head}' is not needed on Windows (see: bypass help).", file=sys.stderr)
+            return 0
     if head not in SUBCOMMANDS and head != "--":
         # `bypass firefox --tor` should work too. A literal --tor for the app: bypass -- app --tor
         rest = []
@@ -1064,14 +1130,14 @@ def main(argv=None):
         cmd = argv[1:]
         if not cmd:
             sys.exit("usage: bypass -- COMMAND [ARGS...]")
-        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose)
+        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system)
     apps = raw_config(cfg_path).get("apps") or {}
     if head.lower() in apps:
         app = apps[head.lower()]
         return friendly_run(list(app["cmd"]) + argv[1:], cfg_path, app=app, tor=tor,
-                            verbose=verbose, label=head.lower())
-    if shutil.which(head) or os.path.isfile(head):
-        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose)
+                            verbose=verbose, label=head.lower(), system=system)
+    if shutil.which(head) or os.path.isfile(head) or (IS_WINDOWS and winlaunch.locate(head)):
+        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system)
     sys.exit(f"bypass: '{head}' is not a bypass command, a saved app, or a program on your PATH.\n"
              "        See: bypass help")
 

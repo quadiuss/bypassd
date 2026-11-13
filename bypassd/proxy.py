@@ -19,17 +19,23 @@ import time
 from . import sni as sniparse
 from .ca import LeafIssuer
 from .policy import Policy, load_config
-from .probe import _mark
+from .probe import SPLIT_STRATEGIES, _mark
 from .socks5 import connect as socks_connect
 
 SO_ORIGINAL_DST = 80          # SOL_IP
 IP6T_SO_ORIGINAL_DST = 80     # SOL_IPV6
 LOG_LOCK = threading.Lock()
+_LOG_STREAM = None             # None: stderr. The Windows launcher runs the proxy in-process.
+
+
+def set_log_stream(stream):
+    global _LOG_STREAM
+    _LOG_STREAM = stream
 
 
 def log(*a):
     with LOG_LOCK:
-        print("[bypassd]", *a, file=sys.stderr, flush=True)
+        print("[bypassd]", *a, file=_LOG_STREAM or sys.stderr, flush=True)
 
 
 def orig_dst(c):
@@ -50,6 +56,7 @@ def dial(ip, port, mark=1, timeout=15):
 
 
 def pipe(a, b):
+    """Copy a -> b until a ends, then pass the end on (half-close), so the peer sees it."""
     try:
         while True:
             d = a.recv(65536)
@@ -59,11 +66,10 @@ def pipe(a, b):
     except OSError:
         pass
     finally:
-        for s in (a, b):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
 
 HELPER_COMMS = {"tor"}   # bypass's own helpers: their traffic is never inspected or rerouted
@@ -138,8 +144,24 @@ class Proxy:
                 # Tor's own relay connections: splice untouched, no checks, no rerouting.
                 self.plain_splice(c, ip, port)
                 return
+            self.route(c, ip, port)
+        except Exception as e:  # keep the proxy alive; one bad flow is not fatal
+            log(f"conn error: {type(e).__name__}: {e}")
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def route(self, c, ip, port, hint=None):
+        """Pick and run the method for one TLS flow to ip:port. `hint` is the name the client
+        asked for (SOCKS5/CONNECT front end); the ClientHello's SNI wins when present.
+        Does not close `c`: the caller owns it."""
+        host = hint or ip
+        try:
+            c.settimeout(30)
             hello = sniparse.read_client_hello(c)
-            name = sniparse.parse_sni(hello) if hello[:1] == b"\x16" else None
+            name = (sniparse.parse_sni(hello) if hello[:1] == b"\x16" else None) or hint
             host = name or ip
             if ":" in ip and name:
                 # IPv6 destination with a known name: use the name's IPv4 address.
@@ -164,14 +186,12 @@ class Proxy:
                     d_note = ""
             else:
                 d_note = ""
+            # The 30 s limit is only for reading the ClientHello. A spliced connection may sit
+            # idle for minutes (keep-alive, websockets) and must keep working afterwards.
+            c.settimeout(None)
             self.dispatch(c, d, ip, port, hello, host, name, d_note)
         except Exception as e:  # keep the proxy alive; one bad flow is not fatal
-            log(f"conn error: {type(e).__name__}: {e}")
-        finally:
-            try:
-                c.close()
-            except OSError:
-                pass
+            log(f"conn error ({host}): {type(e).__name__}: {e}")
 
     def plain_splice(self, c, ip, port):
         up = dial(ip, port)
@@ -181,17 +201,36 @@ class Proxy:
         t.join()
         up.close()
 
-    def split_passthrough(self, c, ip, port, hello, strategy):
-        """Send the client's ClientHello split (see probe.split_hello), then splice untouched."""
-        from .probe import split_hello
-        up = dial(ip, port)
-        up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        chunks = split_hello(hello, self._sni_of(hello), strategy)
-        from .probe import gap_for
-        for i, chunk in enumerate(chunks):
-            up.sendall(chunk)
-            if i + 1 < len(chunks):
-                time.sleep(gap_for(strategy))
+    def split_passthrough(self, c, ip, port, hello, strategy, host=None):
+        """Send the client's ClientHello split (see probe.split_hello), then splice untouched.
+        If the network still resets it before the server answers, the same ClientHello is sent
+        again on a new connection with the next stronger strategy (the server never saw it)."""
+        from .probe import send_split, split_socket
+        order = list(SPLIT_STRATEGIES)
+        later = order[order.index(strategy) + 1:] if strategy in order else []
+        sni = self._sni_of(hello)
+        up, first, used = None, b"", strategy
+        for used in [strategy] + later[:2]:
+            try:
+                up = split_socket(ip, port, used, timeout=10)
+                send_split(up, hello, sni, used)
+                first = up.recv(65536)
+            except OSError as e:
+                log(f"{host or ip}:{port} split ({used}) failed: {type(e).__name__}")
+                first = b""
+            if first:
+                break
+            if up is not None:
+                up.close()
+                up = None
+        if not first:
+            log(f"{host or ip}:{port} unreachable: every split attempt was reset")
+            return
+        if used != strategy and host:
+            log(f"{host}:{port} -> split now uses {used}")
+            self.policy.remember_split(host, port, ip, used)
+        up.settimeout(None)
+        c.sendall(first)
         t = threading.Thread(target=pipe, args=(up, c), daemon=True)
         t.start()
         pipe(c, up)
@@ -213,7 +252,7 @@ class Proxy:
         if d.mode == "passthrough":
             self.passthrough(c, ip, port, hello, host, name)
         elif d.mode == "split":
-            self.split_passthrough(c, d.ip, port, hello, d.via or "tcp1")
+            self.split_passthrough(c, d.ip, port, hello, d.via or "tcp1", name)
         elif d.mode == "decoy":
             self.decoy(c, d.ip, port, hello, name or ip, d.decoy)
         elif d.mode == "tunnel":

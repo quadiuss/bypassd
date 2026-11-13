@@ -1,7 +1,7 @@
 # bypass
 
-Run any Linux program so that sites blocked by SNI filtering work for it,
-without a VPN and without changing the rest of your system.
+Run any program so that sites blocked by SNI filtering work for it, without a
+VPN. Works on **Linux** and **Windows**.
 
 ```bash
 bypass steam
@@ -24,7 +24,35 @@ verifies it:
 Game traffic (UDP) is never touched. Other programs are untouched. Everything
 `bypass` started stops when the program exits.
 
-## Requirements
+## Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File release\windows\install.ps1   # or: pipx install bypassd
+bypass roblox          # Roblox (through Bloxstrap if you have it)
+bypass steam           # exit Steam first (Steam menu > Exit)
+bypass chrome          # or msedge, brave, firefox; close the browser first
+bypass on              # every program that follows the Windows proxy setting, until Ctrl-C
+bypass off             # undo the proxy setting if a run was killed
+```
+
+Needs Python 3.10+ (python.org or `winget install Python.Python.3.12`). No
+administrator rights, no driver. Optional: `tor.exe` for `--tor`.
+
+Windows has no per-program network namespace, so `bypass` runs the same proxy
+on 127.0.0.1 and points the program at it:
+
+| Program | How it reaches the proxy |
+|---|---|
+| Chrome, Edge, Brave, Vivaldi, Opera | `--proxy-server` flag, this browser window only |
+| Firefox, Steam, Roblox | the Windows proxy setting, on while the program runs, then restored exactly |
+| Anything else | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` for that program |
+
+While the Windows proxy setting is on, other programs that follow it also go
+through `bypass`; sites that are not blocked still go direct. If a run is
+killed, the next `bypass` command (or `bypass off`) restores your setting.
+A program that ignores every proxy setting cannot be captured on Windows.
+
+## Linux requirements
 
 Linux with unprivileged user namespaces, Python 3.10+, and:
 
@@ -39,17 +67,17 @@ Linux with unprivileged user namespaces, Python 3.10+, and:
 
 Run `bypass doctor` after installing; it lists anything missing.
 
-## Install
+## Install on Linux
 
 Pick one:
 
 ```bash
 pipx install bypassd                 # from PyPI (once published)
-pipx install ./bypassd-0.2.0-py3-none-any.whl
+pipx install ./bypassd-0.3.0-py3-none-any.whl
 ```
 
 ```bash
-tar xf bypassd-0.2.0.tar.gz && cd bypassd-0.2.0 && ./install.sh
+tar xf bypassd-0.3.0.tar.gz && cd bypassd-0.3.0 && ./install.sh
 ```
 
 On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs it system-wide.

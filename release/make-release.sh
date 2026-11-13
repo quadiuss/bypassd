@@ -14,11 +14,11 @@ mkdir -p "$STAGE"
 cd "$REPO"
 
 ALLOW=(
-  bypassd/__init__.py bypassd/ca.py bypassd/cli.py bypassd/policy.py bypassd/probe.py
-  bypassd/proxy.py bypassd/sni.py bypassd/socks5.py bypassd/defaults.json
+  bypassd/*.py
+  bypassd/defaults.json
   bypassd/README.md bypassd/COVERAGE.md
   etc/bypassd.json install.sh USAGE.md LICENSE pyproject.toml MANIFEST.in
-  tests/test_units.py tests/test_cli.py tests/test_integration.py
+  tests/test_units.py tests/test_cli.py tests/test_integration.py tests/test_windows.py
   tests/fake_socks5.py tests/ipv6_echo.py tests/clients
 )
 for f in "${ALLOW[@]}"; do
@@ -26,7 +26,8 @@ for f in "${ALLOW[@]}"; do
   cp -r "$f" "$STAGE/$f"
 done
 cp README.md "$STAGE/README.md"
-mkdir -p "$STAGE/release" && cp release/PKGBUILD "$STAGE/release/PKGBUILD"
+mkdir -p "$STAGE/release/windows" && cp release/PKGBUILD "$STAGE/release/PKGBUILD"
+cp release/windows/install.ps1 "$STAGE/release/windows/install.ps1"
 find "$STAGE" -depth -name '__pycache__' -exec rm -rf {} +
 
 # Safety net: refuse to ship secrets or personal paths.
@@ -58,5 +59,6 @@ with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as dst:
 with gzip.GzipFile(p, "wb", mtime=0) as fh:
     fh.write(buf.getvalue())
 PY
+cp release/windows/install.ps1 "$OUT/install-windows.ps1"
 (cd "$OUT" && sha256sum -- * > SHA256SUMS)
 ls -l "$OUT"

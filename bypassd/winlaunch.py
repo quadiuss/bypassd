@@ -1,0 +1,475 @@
+"""Windows launcher: the same per-site chain as on Linux, reached through a local proxy.
+
+Windows has no per-program network namespace, so traffic is brought to the proxy in one of
+three ways, chosen per program:
+
+  env      HTTP(S)_PROXY / ALL_PROXY for the program only (command-line tools, most runtimes)
+  flag     --proxy-server for Chromium-family browsers (Chrome, Edge, Brave, Vivaldi, Opera)
+  system   the Windows proxy setting (the one in Settings > Network > Proxy), set while the
+           program runs and restored afterwards. Used for programs that follow it but ignore
+           the others: Firefox, Steam, Roblox. Other programs that follow it get the same
+           treatment meanwhile; sites that are not blocked still go direct, unchanged.
+
+Behind the proxy everything is as on Linux: direct when a site works, a split ClientHello
+when the network blocks it (sent straight from this machine, so the short fast split works),
+Tor only with --tor. Game traffic (UDP) never touches the proxy.
+"""
+import copy
+import ctypes
+import glob
+import json
+import ntpath
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from . import proxy as proxymod
+from .policy import DEFAULTS, load_config
+
+IS_WINDOWS = sys.platform == "win32"
+
+CHROMIUM = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe",
+            "helium.exe", "thorium.exe", "yandex.exe"}
+SYSTEM_PROXY_APPS = {"firefox.exe", "zen.exe", "librewolf.exe", "floorp.exe", "waterfox.exe",
+                     "steam.exe", "robloxplayerbeta.exe", "robloxplayerlauncher.exe",
+                     "bloxstrap.exe", "fishstrap.exe", "roblox.exe"}
+# A launcher that starts the real program and exits: keep the proxy up while these run.
+WATCH = {"bloxstrap.exe": ["RobloxPlayerBeta.exe"], "fishstrap.exe": ["RobloxPlayerBeta.exe"],
+         "robloxplayerlauncher.exe": ["RobloxPlayerBeta.exe"],
+         "steam.exe": ["steam.exe", "steamwebhelper.exe"]}
+SINGLE_INSTANCE = {"steam.exe": "Steam", "firefox.exe": "Firefox", "zen.exe": "Zen",
+                   "robloxplayerbeta.exe": "Roblox", **{c: "this browser" for c in CHROMIUM}}
+
+
+# ---------------------------------------------------------------------------- paths and apps
+
+def state_dir():
+    return os.environ.get("BYPASSD_STATE") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local"), "bypassd")
+
+
+def config_path():
+    return os.environ.get("BYPASSD_CONFIG") or os.path.join(
+        os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming"), "bypassd", "config.json")
+
+
+def _first_existing(*patterns):
+    for pat in patterns:
+        hits = sorted(glob.glob(os.path.expandvars(pat)), key=os.path.getmtime, reverse=True)
+        if hits:
+            return hits[0]
+    return None
+
+
+def find_steam():
+    path = _first_existing(r"%ProgramFiles(x86)%\Steam\steam.exe", r"%ProgramFiles%\Steam\steam.exe")
+    if path:
+        return path
+    if IS_WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+                exe = winreg.QueryValueEx(k, "SteamExe")[0]
+                if os.path.exists(exe):
+                    return exe
+        except OSError:
+            pass
+    return shutil.which("steam")
+
+
+def find_roblox():
+    """Bloxstrap/Fishstrap if installed (they keep Roblox updated), else the newest Roblox player."""
+    return _first_existing(r"%LOCALAPPDATA%\Bloxstrap\Bloxstrap.exe",
+                           r"%LOCALAPPDATA%\Fishstrap\Fishstrap.exe",
+                           r"%LOCALAPPDATA%\Roblox\Versions\*\RobloxPlayerBeta.exe",
+                           r"%ProgramFiles(x86)%\Roblox\Versions\*\RobloxPlayerBeta.exe")
+
+
+def default_apps():
+    return {
+        "roblox": {"description": "Roblox (via Bloxstrap if installed)", "cmd": ["@roblox"],
+                   "tor": False, "rules": []},
+        "steam": {"description": "Steam client", "cmd": ["@steam"], "tor": False, "rules": []},
+    }
+
+
+KNOWN = {
+    "chrome": [r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+               r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+               r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"],
+    "msedge": [r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+               r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"],
+    "brave": [r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+              r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"],
+    "vivaldi": [r"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe"],
+    "opera": [r"%LOCALAPPDATA%\Programs\Opera\opera.exe"],
+    "firefox": [r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+                r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe"],
+    "zen": [r"%ProgramFiles%\Zen Browser\zen.exe", r"%LOCALAPPDATA%\Zen Browser\zen.exe"],
+    "librewolf": [r"%ProgramFiles%\LibreWolf\librewolf.exe"],
+}
+KNOWN["edge"] = KNOWN["msedge"]
+
+
+def locate(name):
+    """Path of a program by name: PATH first, then the usual install folders."""
+    if os.path.isfile(name):
+        return name
+    found = shutil.which(name)
+    if found:
+        return found
+    key = name.lower().removesuffix(".exe")
+    if key == "steam":
+        return find_steam()
+    if key == "roblox":
+        return find_roblox()
+    return _first_existing(*KNOWN.get(key, []))
+
+
+def resolve_cmd(cmd):
+    """Expand @steam / @roblox to the installed program, and bare names via PATH."""
+    cmd = list(cmd)
+    if cmd and cmd[0] in ("@steam", "@roblox"):
+        exe = find_steam() if cmd[0] == "@steam" else find_roblox()
+        if not exe:
+            what = "Steam" if cmd[0] == "@steam" else "Roblox (or Bloxstrap)"
+            sys.exit(f"bypass: {what} is not installed where bypass looks for it.\n"
+                     f"        Run it by path instead: bypass \"C:\\path\\to\\program.exe\"")
+        cmd[0] = exe
+    elif cmd:
+        found = locate(cmd[0])
+        if found:
+            cmd[0] = found
+    return cmd
+
+
+def capture_mode(exe_path, force_system=False):
+    exe = ntpath.basename(exe_path).lower()
+    if not exe.endswith(".exe"):
+        exe += ".exe"
+    if force_system:
+        return "system"
+    if exe in CHROMIUM:
+        return "flag"
+    if exe in SYSTEM_PROXY_APPS:
+        return "system"
+    return "env"
+
+
+# ---------------------------------------------------------------------------- processes
+
+def running(image):
+    """True if a process with this image name runs (tasklist; no extra modules needed)."""
+    if not IS_WINDOWS:
+        return False
+    r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH", "/FO", "CSV"],
+                       capture_output=True, text=True, creationflags=_NO_WINDOW)
+    return f'"{image.lower()}"' in r.stdout.lower()
+
+
+def pid_alive(pid):
+    if not IS_WINDOWS:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+    k32.CloseHandle(h)
+    return bool(ok) and code.value == 259          # STILL_ACTIVE
+
+
+_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0       # CREATE_NO_WINDOW
+
+
+# ---------------------------------------------------------------------------- system proxy
+
+INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+INET_VALUES = ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL", "AutoDetect")
+
+
+class WinReg:
+    """The few registry calls needed, behind an interface tests can replace."""
+
+    def __init__(self):
+        import winreg
+        self.w = winreg
+
+    def read(self):
+        out = {}
+        with self.w.OpenKey(self.w.HKEY_CURRENT_USER, INET_KEY) as k:
+            for name in INET_VALUES:
+                try:
+                    val, typ = self.w.QueryValueEx(k, name)
+                    out[name] = [val, typ]
+                except OSError:
+                    out[name] = None
+        return out
+
+    def write(self, values):
+        with self.w.OpenKey(self.w.HKEY_CURRENT_USER, INET_KEY, 0, self.w.KEY_SET_VALUE) as k:
+            for name, v in values.items():
+                if v is None:
+                    try:
+                        self.w.DeleteValue(k, name)
+                    except OSError:
+                        pass
+                else:
+                    self.w.SetValueEx(k, name, 0, v[1], v[0])
+        self.refresh()
+
+    @staticmethod
+    def refresh():
+        try:
+            wininet = ctypes.windll.wininet
+            wininet.InternetSetOptionW(0, 39, 0, 0)   # INTERNET_OPTION_SETTINGS_CHANGED
+            wininet.InternetSetOptionW(0, 37, 0, 0)   # INTERNET_OPTION_REFRESH
+        except (AttributeError, OSError):
+            pass
+
+
+REG_DWORD, REG_SZ = 4, 1
+
+
+class SystemProxy:
+    """Points the Windows proxy setting at us, and puts back exactly what was there.
+
+    The previous values are saved to a file first, so a run that was killed (closed console,
+    power loss) is undone by the next `bypass` command, or by `bypass off`."""
+
+    def __init__(self, sd, reg=None):
+        self.backup = os.path.join(sd, "system-proxy-backup.json")
+        self.reg = reg or WinReg()
+
+    def holder(self):
+        """PID of a live bypass run that holds the setting, or None."""
+        try:
+            with open(self.backup) as fh:
+                pid = json.load(fh).get("pid")
+        except (OSError, ValueError):
+            return None
+        return pid if pid and pid != os.getpid() and pid_alive(pid) else None
+
+    def recover(self):
+        """Undo a setting left behind by a run that no longer exists. True if something was undone."""
+        if not os.path.exists(self.backup) or self.holder():
+            return False
+        try:
+            with open(self.backup) as fh:
+                saved = json.load(fh)["values"]
+        except (OSError, ValueError, KeyError):
+            os.unlink(self.backup)
+            return False
+        self.reg.write(saved)
+        os.unlink(self.backup)
+        return True
+
+    def enable(self, port):
+        self.recover()
+        if self.holder():
+            raise RuntimeError("another bypass run is using the Windows proxy setting; close it first")
+        saved = self.reg.read()
+        tmp = self.backup + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"pid": os.getpid(), "values": saved}, fh)
+        os.replace(tmp, self.backup)
+        self.reg.write({
+            "ProxyEnable": [1, REG_DWORD],
+            "ProxyServer": [f"127.0.0.1:{port}", REG_SZ],
+            "ProxyOverride": ["<local>;localhost;127.*;10.*;192.168.*;172.16.*", REG_SZ],
+            "AutoConfigURL": None,      # a PAC script would override the manual setting
+            "AutoDetect": [0, REG_DWORD],
+        })
+
+    def disable(self):
+        try:
+            with open(self.backup) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if data.get("pid") not in (None, os.getpid()):
+            return
+        self.reg.write(data["values"])
+        try:
+            os.unlink(self.backup)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------- Tor
+
+def start_tor(run_dir):
+    """Start tor.exe (Tor Expert Bundle) with a private SOCKS port; returns (process, "127.0.0.1:port")."""
+    tor = shutil.which("tor") or _first_existing(r"%ProgramFiles%\Tor\tor.exe",
+                                                  r"%LOCALAPPDATA%\Tor\tor.exe",
+                                                  r"%USERPROFILE%\Desktop\Tor Browser\Browser\TorBrowser\Tor\tor.exe")
+    if not tor:
+        sys.exit("bypass: --tor needs tor.exe. Install the Tor Expert Bundle from torproject.org\n"
+                 "        and put tor.exe on your PATH (or keep Tor Browser on your Desktop).")
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    data = os.path.join(run_dir, "tor-data")
+    os.makedirs(data, exist_ok=True)
+    logf = os.path.join(run_dir, "tor.log")
+    proc = subprocess.Popen([tor, "--SocksPort", f"127.0.0.1:{port}", "--DataDirectory", data,
+                             "--Log", f"notice file {logf}", "--ClientOnly", "1"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=_NO_WINDOW)
+    print("bypass: waiting for Tor to connect...", file=sys.stderr)
+    for _ in range(180):
+        try:
+            with open(logf, errors="replace") as fh:
+                if "Bootstrapped 100%" in fh.read():
+                    return proc, f"127.0.0.1:{port}"
+        except OSError:
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(1)
+    proc.kill()
+    sys.exit(f"bypass: Tor did not finish connecting (log: {logf})")
+
+
+# ---------------------------------------------------------------------------- run
+
+def _log_to(path, verbose):
+    fh = open(path, "a", buffering=1, encoding="utf-8")
+    proxymod.set_log_stream(None if verbose else fh)
+    return fh
+
+
+def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, hold=False,
+        reg=None, sd=None):
+    """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
+    keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
+    from .frontproxy import FrontProxy
+    sd = sd or state_dir()
+    os.makedirs(sd, exist_ok=True)
+    run_dir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=_runs(sd))
+    log_path = os.path.join(run_dir, "proxy.log")
+    logfh = _log_to(log_path, verbose)
+    _write_last(sd, log_path)
+
+    sysproxy = SystemProxy(sd, reg)
+    if sysproxy.recover():
+        print("bypass: restored the Windows proxy setting left by an earlier run.", file=sys.stderr)
+
+    eff = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(cfg)}
+    eff["decoy_names"] = []          # the local-relay fallback needs a trusted CA; not used here
+    tor_proc = None
+    if tor:
+        tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
+
+    if not hold:
+        cmd = resolve_cmd(cmd)
+        exe = ntpath.basename(cmd[0]).lower()
+        if exe in SINGLE_INSTANCE and running(ntpath.basename(cmd[0])):
+            sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
+                     " first\n        (for Steam: Steam menu > Exit); otherwise the new window only"
+                     " reconnects to the running copy.")
+        mode = capture_mode(cmd[0], force_system)
+    else:
+        mode = "system"
+
+    px = FrontProxy(eff, sd)
+    port = px.start()
+    env = dict(os.environ)
+    url = f"http://127.0.0.1:{port}"
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        env[k] = url
+    env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://127.0.0.1:{port}"
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    if mode == "flag":
+        cmd = cmd[:1] + [f"--proxy-server=socks5://127.0.0.1:{port}",
+                         "--proxy-bypass-list=<-loopback>"] + cmd[1:]
+    name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
+    rc = 0
+    try:
+        if mode == "system":
+            sysproxy.enable(port)
+        if hold:
+            print(f"bypass: on. Programs that follow the Windows proxy setting now use the bypass.\n"
+                  f"        Start Roblox, Steam or a browser normally. Press Ctrl-C to turn it off.",
+                  file=sys.stderr)
+            while True:
+                time.sleep(1)
+        print(f"bypass: starting {name}" + (" (with Tor)" if tor else "")
+              + (" - the Windows proxy setting is on until it closes" if mode == "system" else ""),
+              file=sys.stderr)
+        child = subprocess.Popen(cmd, env=env)
+        while child.poll() is None:
+            time.sleep(0.5)
+        rc = child.returncode
+        for image in WATCH.get(ntpath.basename(cmd[0]).lower(), []):
+            # The launcher handed over to the real program: stay up while it runs.
+            while running(image):
+                time.sleep(2)
+    except KeyboardInterrupt:
+        rc = 130
+    except RuntimeError as e:
+        print(f"bypass: {e}", file=sys.stderr)
+        rc = 1
+    finally:
+        if mode == "system":
+            sysproxy.disable()
+        px.stop()
+        if tor_proc is not None:
+            tor_proc.kill()
+        proxymod.set_log_stream(None)
+        logfh.close()
+    if rc not in (0, 130):
+        print(f"bypass: details in {log_path}", file=sys.stderr)
+    return rc
+
+
+def turn_off(sd=None, reg=None):
+    sp = SystemProxy(sd or state_dir(), reg)
+    holder = sp.holder()
+    if holder:
+        print(f"bypass: a bypass run (process {holder}) is holding the proxy setting; "
+              "close that window or press Ctrl-C in it.", file=sys.stderr)
+        return 1
+    if sp.recover():
+        print("bypass: the Windows proxy setting is back to what it was.")
+    else:
+        print("bypass: nothing to undo; the Windows proxy setting is not changed by bypass.")
+    return 0
+
+
+def doctor(cfg_path):
+    ok = sys.version_info >= (3, 10)
+    print(f"  {'ok ' if ok else 'OLD'}  Python {sys.version.split()[0]}" + ("" if ok else "  -> install 3.10+"))
+    tor = shutil.which("tor")
+    print(f"  {'ok ' if tor else '-- '}  tor.exe   " + ("--tor available" if tor else
+          "optional, for --tor (Tor Expert Bundle from torproject.org)"))
+    steam, roblox = find_steam(), find_roblox()
+    print(f"  {'ok ' if steam else '-- '}  Steam     {steam or 'not found (bypass steam needs it)'}")
+    print(f"  {'ok ' if roblox else '-- '}  Roblox    {roblox or 'not found (bypass roblox needs it)'}")
+    cfg = load_config(cfg_path)
+    print(f"Config:  {cfg_path}  ({len(cfg.get('rules', []))} blocked sites, {len(cfg.get('apps') or {})} apps)")
+    print(f"State:   {state_dir()}")
+    print(f"Command: {shutil.which('bypass') or 'not on PATH (pip/pipx install adds it)'}")
+    print("\nAll set." if ok else "\nFix the item above, then try again.")
+    return 0 if ok else 1
+
+
+def _runs(sd):
+    d = os.path.join(sd, "runs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _write_last(sd, log_path):
+    with open(os.path.join(sd, "last-run.txt"), "w") as fh:
+        fh.write(log_path + "\n")

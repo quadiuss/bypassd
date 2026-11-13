@@ -13,6 +13,8 @@ import struct
 import threading
 import time
 
+from . import hostdial
+
 SO_MARK = 36
 
 
@@ -54,7 +56,10 @@ def http_ok(ip, port, sni, host, path="/", timeout=5, mark=1):
 # A DPI box that resets or intercepts a TLS connection often inspects only the first packet or
 # the first TLS record. Splitting the ClientHello changes what it sees. The server reassembles
 # the bytes, so the TLS session is the real one, with the real certificate.
-SPLIT_STRATEGIES = ("plain", "tcp1", "tls1", "tlssni", "bytewise", "bytewise_slow")
+SPLIT_STRATEGIES = ("plain", "tcp1", "tls1", "tlssni", "head8", "bytewise", "bytewise_slow")
+# head8: the first 8 bytes one per write, then the rest. Measured from the host side (see
+# hostdial): 6+ single-byte pieces 10 ms apart pass the inspection reliably; 8 leaves a margin.
+HEAD_SHORT = 8
 # Covers the TLS record header, handshake header, version and random (43 bytes). Measured inside
 # the namespace: shorter heads fail, and 43 bytes with 10 ms pauses works reliably (pasta merges
 # writes that arrive closer together than that).
@@ -74,6 +79,9 @@ def split_hello(hello, host, strategy):
     """Chunks to send the client's ClientHello in, for one strategy. Falls back to a TCP split."""
     if strategy == "plain":
         return [hello]
+    if strategy == "head8":
+        head = [hello[i:i + 1] for i in range(min(HEAD_SHORT, len(hello)))]
+        return head + [hello[HEAD_SHORT:]] if len(hello) > HEAD_SHORT else head
     if strategy in ("bytewise", "bytewise_slow"):
         # The first BYTEWISE_HEAD bytes one per write (each becomes its own TCP segment, so the
         # inspection box never sees the start of the handshake in one piece); the rest in one write.
@@ -100,7 +108,36 @@ def gap_for(strategy):
     """Pause between split writes: long enough that each write stays its own segment through the
     namespace bridge (pasta merges closer writes). The needed pause differs by host, so there is
     a fast and a slow variant; the probe picks whichever works."""
-    return {"bytewise": 0.01, "bytewise_slow": 0.03}.get(strategy, 0.05)
+    return {"head8": 0.01, "bytewise": 0.01, "bytewise_slow": 0.03}.get(strategy, 0.05)
+
+
+def split_socket(ip, port, strategy, timeout):
+    """A connected socket for sending a split ClientHello. From the host side when the launcher
+    offers it (writes stay separate segments), otherwise from inside the namespace."""
+    if strategy != "plain" and hostdial.available():
+        try:
+            s = hostdial.connect(ip, port, timeout)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return s
+        except OSError:
+            pass
+    s = _mark(socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM), 1)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+    except OSError:
+        s.close()
+        raise
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return s
+
+
+def send_split(sock, hello, host, strategy):
+    chunks = split_hello(hello, host, strategy)
+    for i, chunk in enumerate(chunks):
+        sock.sendall(chunk)
+        if i + 1 < len(chunks):
+            time.sleep(gap_for(strategy))
 
 
 def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=False):
@@ -112,11 +149,11 @@ def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=Fa
     any_status=True   any HTTP status counts (proves the path is not blocked: a real server
                       answered over a verified session; a 403 for "/" is still reachable)
     """
-    raw = _mark(socket.socket(socket.AF_INET, socket.SOCK_STREAM), 1)
-    raw.settimeout(timeout)
     try:
-        raw.connect((ip, 443))
-        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw = split_socket(ip, 443, strategy, timeout)
+    except OSError:
+        return False
+    try:
         ctx = ssl.create_default_context()
         inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
         obj = ctx.wrap_bio(inc, out, server_side=False, server_hostname=host)
@@ -125,11 +162,7 @@ def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=Fa
         except ssl.SSLWantReadError:
             pass
         hello = out.read()
-        chunks = split_hello(hello, host, strategy)
-        for chunk in chunks:
-            raw.sendall(chunk)
-            if len(chunks) > 1:
-                time.sleep(gap_for(strategy))
+        send_split(raw, hello, host, strategy)
         while True:
             try:
                 obj.do_handshake()

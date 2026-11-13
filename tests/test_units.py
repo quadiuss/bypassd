@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -349,3 +350,45 @@ def test_pinned_host_goes_straight_to_a_tunnel_tier():
     assert p.mark_pin_suspect("www.blocked.test")
     d2 = p.decide("www.blocked.test", "1.2.3.4")
     assert d2.mode == "tunnel" and d2.via == "tor"       # never the decoy again
+
+
+def test_hostdial_passes_a_connected_socket(tmp_path):
+    from bypassd import hostdial
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    dialer = hostdial.serve(str(tmp_path / "s"))
+    old = hostdial._path
+    try:
+        hostdial.set_path(str(tmp_path / "s"))
+        s = hostdial.connect("127.0.0.1", srv.getsockname()[1], timeout=5)
+        peer, _ = srv.accept()
+        s.sendall(b"hi")
+        assert peer.recv(2) == b"hi"
+        s.close()
+        peer.close()
+        with pytest.raises(OSError):
+            hostdial.connect("127.0.0.1", 1, timeout=2)   # refused: reported, no fd
+    finally:
+        hostdial.set_path(old)
+        dialer.close()
+        srv.close()
+
+
+def test_spliced_connection_survives_idle_client():
+    """Regression: the ClientHello read timeout used to stay on the client socket, so a
+    keep-alive connection idle for 30 s stopped forwarding (Roblox server hops failed)."""
+    from bypassd.proxy import pipe
+    a1, a2 = socket.socketpair()
+    b1, b2 = socket.socketpair()
+    a2.settimeout(0.2)                      # the proxy's side of the app connection
+    a2.settimeout(None)                     # what handle() now does before splicing
+    t = threading.Thread(target=pipe, args=(a2, b1), daemon=True)
+    t.start()
+    time.sleep(0.5)                         # idle longer than the old timeout
+    a1.sendall(b"late request")
+    b2.settimeout(2)
+    assert b2.recv(64) == b"late request"
+    a1.close()                              # app closes: the end is passed on
+    assert b2.recv(64) == b""
+    t.join(2)

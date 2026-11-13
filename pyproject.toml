@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bypassd"
-version = "0.2.0"
-description = "Run any Linux program so that SNI-filtered sites work for it, without a VPN (rootless network namespace + per-site TLS split)"
+version = "0.3.0"
+description = "Run any program so that SNI-filtered sites work for it, without a VPN (Linux: rootless network namespace; Windows: local proxy) with a per-site TLS split"
 readme = "USAGE.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -15,6 +15,7 @@ keywords = ["sni", "censorship", "dpi", "network-namespace", "proxy", "steam"]
 classifiers = [
     "Environment :: Console",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Topic :: Internet :: Proxy Servers",
 ]

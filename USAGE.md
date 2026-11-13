@@ -98,10 +98,20 @@ bypass remove-app myapp
   intercepted, and transfer speed is the normal one (measured: the same as
   an unblocked connection).
 - Game traffic (UDP) is never sent through the proxy or Tor.
-- A split adds about half a second to starting each new connection to such a
-  site. Connections that are already open run at full speed.
+- A split adds well under a tenth of a second to starting each new connection
+  to such a site: the pieces are sent from outside the private network, where
+  they stay separate. Connections that are already open run at full speed,
+  and stay open however long they sit idle.
 - Tor exits can see the traffic they carry, like any relay; HTTPS keeps the
   content encrypted end to end.
+
+## On Windows
+
+The same commands, with a few differences (see README.md, "Windows"):
+`bypass roblox`, `bypass steam`, `bypass chrome`, `bypass on` / `bypass off`.
+Settings are in `%APPDATA%\bypassd\config.json`, logs in
+`%LOCALAPPDATA%\bypassd\runs`. The browser certificate commands and
+`bypass desktop` are Linux-only and not needed on Windows.
 
 ## Files
 

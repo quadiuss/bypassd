@@ -2,15 +2,18 @@
 
 Chain for a host that the network blocks (in order, first verified method wins):
   1. passthrough   the real connection works (no interception at all)
-  2. decoy         a local relay with a harmless SNI (fast, local)
-  3. desync tier   a local DPI-desync SOCKS5 proxy, e.g. your ciadpi/byedpi (no third party)
-  4. tor tier      a private Tor exit (slow, but reaches hosts that refuse the others)
-  5. unreachable
+  2. split         the same connection, with the ClientHello sent in pieces
+  3. decoy         a local relay with a harmless SNI (fast, local)
+  4. desync tier   a local DPI-desync SOCKS5 proxy, e.g. your ciadpi/byedpi (no third party)
+  5. tor tier      a private Tor exit (slow, but reaches hosts that refuse the others)
+  6. unreachable
 """
 import json
+import sys
 import threading
 from dataclasses import dataclass
 
+from . import hostdial
 from .probe import SPLIT_STRATEGIES, Cache, direct_status, http_ok, http_ok_socks, v4_addresses, verified_http
 
 _LOCKS = {}
@@ -106,13 +109,16 @@ class Policy:
                                  "via": d.via}, ttl=self.cfg.get("pin_tunnel_ttl", 86400)
                            if d.mode == "tunnel" else 60)
             return d
+        if hit and hit["mode"] == "split" and hit.get("dial") != _dial_tag():
+            hit = None   # chosen over the other dialing path: the cheapest strategy differs there
         if hit:
             if hit["mode"] == "unreachable":
                 return Decision("unreachable", reason="cached: " + hit.get("reason", ""))
             return Decision(hit["mode"], hit.get("ip"), hit.get("decoy"), hit.get("reason", "cached"),
                             hit.get("via"))
         d = self._probe_chain(host, dst_ip, port, path)
-        value = {"mode": d.mode, "ip": d.ip, "decoy": d.decoy, "reason": d.reason, "via": d.via}
+        value = {"mode": d.mode, "ip": d.ip, "decoy": d.decoy, "reason": d.reason, "via": d.via,
+                 "dial": _dial_tag()}
         # Negative verdicts are short-lived: apps retry hard, so re-probing costs seconds each time.
         # A working split or direct path rarely changes; probing it again costs seconds.
         ttl = 60 if d.mode == "unreachable" else (3600 if d.mode in ("split", "passthrough") else None)
@@ -184,6 +190,12 @@ class Policy:
                            ttl=3600 if status == "ok" else self.cfg.get("learned_ttl", 21600))
             return status
 
+    def remember_split(self, host, port, ip, strategy):
+        """A connection needed a later strategy than the cached one: use that from now on."""
+        self.cache.put(f"{host}:{port}", {"mode": "split", "ip": ip, "decoy": None,
+                                          "reason": f"blocked directly; split ({strategy}) works",
+                                          "via": strategy, "dial": _dial_tag()}, ttl=3600)
+
     def forget(self, host, port=443):
         """Drop a cached verdict so the next connection re-probes."""
         self.cache.delete(f"{host}:{port}")
@@ -207,6 +219,12 @@ class Policy:
                                           "reason": "decoy handshake then no request (pinning?)"},
                        ttl=self.cfg.get("pin_tunnel_ttl", 86400))
         return True
+
+
+def _dial_tag():
+    # "host": split pieces leave this machine as written (host dialer, or no namespace at all,
+    # as on Windows). "ns": they pass through the namespace bridge, which merges them.
+    return "host" if hostdial.available() or sys.platform == "win32" else "ns"
 
 
 def _lock_for(key):
