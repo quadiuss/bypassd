@@ -141,6 +141,8 @@ def resolve_cmd(cmd):
             sys.exit(f"bypass: {what} is not installed where bypass looks for it.\n"
                      f"        Run it by path instead: bypass \"C:\\path\\to\\program.exe\"")
         cmd[0] = exe
+        if len(cmd) == 1 and ntpath.basename(exe).lower() == "robloxplayerbeta.exe":
+            cmd.append("-app")      # what Roblox's own launcher passes; without it the player exits
     elif cmd:
         found = locate(cmd[0])
         if found:

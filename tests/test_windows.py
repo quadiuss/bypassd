@@ -182,6 +182,13 @@ def test_resolve_presets_and_known_paths(monkeypatch, tmp_path):
     fake.write_text("")
     monkeypatch.setattr(winlaunch, "find_steam", lambda: str(fake))
     assert winlaunch.resolve_cmd(["@steam", "-silent"]) == [str(fake), "-silent"]
+    player = tmp_path / "version-1" / "RobloxPlayerBeta.exe"
+    player.parent.mkdir()
+    player.write_text("")
+    monkeypatch.setattr(winlaunch, "find_roblox", lambda: str(player))
+    assert winlaunch.resolve_cmd(["@roblox"]) == [str(player), "-app"]
+    assert winlaunch.resolve_cmd(["@roblox", "roblox-player:1+launchmode:play"]) == [
+        str(player), "roblox-player:1+launchmode:play"]
     monkeypatch.setattr(winlaunch, "find_roblox", lambda: None)
     with pytest.raises(SystemExit):
         winlaunch.resolve_cmd(["@roblox"])
