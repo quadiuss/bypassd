@@ -94,8 +94,11 @@ jobs:
           $state = "$env:LOCALAPPDATA\bypassd"
           # 1) the installer, through the Windows proxy setting
           $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList '--system', $inst
-          for ($i = 0; $i -lt 36 -and -not (Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue); $i++) { Start-Sleep 5 }
+          for ($i = 0; $i -lt 60 -and -not (Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue); $i++) { Start-Sleep 5 }
           Start-Sleep 20
+          Write-Output "--- where did Roblox go?"
+          Get-ChildItem -Path "$env:LOCALAPPDATA", "${env:ProgramFiles(x86)}", "$env:ProgramFiles", "$env:TEMP" -Recurse -Depth 4 -Filter "Roblox*.exe" -ErrorAction SilentlyContinue | Select-Object FullName, Length
+          Get-ChildItem "$env:LOCALAPPDATA\Roblox" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 30 FullName
           $log1 = Get-Content (Get-Content "$state\last-run.txt")
           Get-Process Roblox* -ErrorAction SilentlyContinue | Format-Table Name, Id
           Stop-Process -Name RobloxPlayerInstaller, RobloxPlayerBeta, RobloxCrashHandler -Force -ErrorAction SilentlyContinue
