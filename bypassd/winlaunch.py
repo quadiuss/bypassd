@@ -85,6 +85,8 @@ def find_roblox():
     return _first_existing(r"%LOCALAPPDATA%\Bloxstrap\Bloxstrap.exe",
                            r"%LOCALAPPDATA%\Fishstrap\Fishstrap.exe",
                            r"%LOCALAPPDATA%\Roblox\Versions\*\RobloxPlayerBeta.exe",
+                           # installed with administrator rights:
+                           r"%ProgramFiles%\Roblox\Versions\*\RobloxPlayerBeta.exe",
                            r"%ProgramFiles(x86)%\Roblox\Versions\*\RobloxPlayerBeta.exe")
 
 
