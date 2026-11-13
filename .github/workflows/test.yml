@@ -111,8 +111,15 @@ jobs:
           for ($i = 0; $i -lt 12 -and -not $p.HasExited; $i++) { Start-Sleep 5 }
           Write-Output "bypass roblox exited: $($p.HasExited) code: $(if ($p.HasExited) { $p.ExitCode })"
           Get-Content "$env:RUNNER_TEMP\roblox-bypass.err" -ErrorAction SilentlyContinue | Select-Object -First 40
-          $rl = Get-ChildItem "$env:LOCALAPPDATA\Roblox\logs\*Player*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-          if ($rl) { Write-Output "--- $($rl.Name)"; Get-Content $rl.FullName | Select-Object -Last 25 }
+          Write-Output "--- control: the same player started WITHOUT bypass"
+          $exe = (Get-ChildItem "$env:ProgramFiles\Roblox\Versions\*\RobloxPlayerBeta.exe" | Select-Object -First 1).FullName
+          $c = Start-Process -PassThru $exe -ArgumentList '-app'
+          for ($i = 0; $i -lt 6 -and -not $c.HasExited; $i++) { Start-Sleep 5 }
+          Write-Output "without bypass: exited=$($c.HasExited) code=$(if ($c.HasExited) { $c.ExitCode })"
+          Stop-Process -Name RobloxPlayerBeta -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:LOCALAPPDATA\Roblox\logs" | Sort-Object LastWriteTime | Select-Object -Last 4 Name, Length
+          $rl = Get-ChildItem "$env:LOCALAPPDATA\Roblox\logs\*.log" | Where-Object Name -notmatch 'Installer' | Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($rl) { Write-Output "--- $($rl.Name)"; Get-Content $rl.FullName | Select-Object -Last 30 }
           $log2 = Get-Content "$env:RUNNER_TEMP\roblox-bypass.err" -ErrorAction SilentlyContinue
           $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
           Write-Output "during Roblox: ProxyEnable=$($k.ProxyEnable) ProxyServer=$($k.ProxyServer)"
