@@ -107,9 +107,13 @@ jobs:
           Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue | Select-Object FullName
           # 2) the installed player, through the preset
           bypass doctor
-          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList 'roblox'
-          Start-Sleep 60
-          $log2 = Get-Content (Get-Content "$state\last-run.txt")
+          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList '-v', 'roblox' -RedirectStandardError "$env:RUNNER_TEMP\roblox-bypass.err"
+          for ($i = 0; $i -lt 12 -and -not $p.HasExited; $i++) { Start-Sleep 5 }
+          Write-Output "bypass roblox exited: $($p.HasExited) code: $(if ($p.HasExited) { $p.ExitCode })"
+          Get-Content "$env:RUNNER_TEMP\roblox-bypass.err" -ErrorAction SilentlyContinue | Select-Object -First 40
+          $rl = Get-ChildItem "$env:LOCALAPPDATA\Roblox\logs\*Player*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($rl) { Write-Output "--- $($rl.Name)"; Get-Content $rl.FullName | Select-Object -Last 25 }
+          $log2 = Get-Content "$env:RUNNER_TEMP\roblox-bypass.err" -ErrorAction SilentlyContinue
           $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
           Write-Output "during Roblox: ProxyEnable=$($k.ProxyEnable) ProxyServer=$($k.ProxyServer)"
           Get-Process Roblox* -ErrorAction SilentlyContinue | Format-Table Name, Id
