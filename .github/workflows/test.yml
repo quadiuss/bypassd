@@ -67,6 +67,34 @@ jobs:
           if (-not ($log -match 'example.com:443 -> split')) { Write-Output "Firefox traffic did not take the split path"; exit 1 }
           $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
           if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }
+      - name: Live - simulated SNI filter, automatic direct -> split choice (curl and real Chrome)
+        shell: pwsh
+        run: |
+          $ip = [System.Net.Dns]::GetHostAddresses('example.com') | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1
+          $dpi = Start-Process -PassThru -NoNewWindow python -ArgumentList 'tests\fake_dpi.py', '127.0.0.2', $ip.IPAddressToString, 'example.com' -RedirectStandardOutput "$env:RUNNER_TEMP\dpi.out"
+          Start-Sleep 2
+          Add-Content -Path "$env:WINDIR\System32\drivers\etc\hosts" -Value "`n127.0.0.2 example.com"
+          ipconfig /flushdns | Out-Null
+          # 1) without bypass the "network" now blocks example.com
+          curl.exe -s -o NUL -m 10 -w "without bypass: %{http_code} (curl exit follows)`n" https://example.com/; Write-Output "curl exit: $LASTEXITCODE"
+          if ($LASTEXITCODE -eq 0) { Write-Output "the simulated filter did not block"; exit 1 }
+          # 2) bypass decides by itself: no forced rule, a normal (auto) entry
+          bypass unblock example.com
+          bypass block example.com
+          bypass curl.exe -s -o NUL -w "with bypass (curl): %{http_code}`n" https://example.com/
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt"); $log
+          if (-not ($log -match 'example.com:443 -> split \(blocked directly; split')) { Write-Output "bypass did not choose the split by itself"; exit 1 }
+          bypass chrome --headless=new --disable-gpu --no-first-run --dump-dom https://example.com/ | Select-String -SimpleMatch "Example Domain"
+          if (-not $?) { Write-Output "Chrome did not load the page through the simulated filter"; exit 1 }
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
+          $log | Select-String 'example.com'
+          Get-Content "$env:RUNNER_TEMP\dpi.out"
+          if (-not ((Get-Content "$env:RUNNER_TEMP\dpi.out") -match 'RESET')) { exit 1 }
+          if (-not ((Get-Content "$env:RUNNER_TEMP\dpi.out") -match 'pass')) { exit 1 }
+          # undo
+          (Get-Content "$env:WINDIR\System32\drivers\etc\hosts") | Where-Object { $_ -notmatch '127.0.0.2 example.com' } | Set-Content "$env:WINDIR\System32\drivers\etc\hosts"
+          Stop-Process -Id $dpi.Id -Force
       - name: Live - real Steam client through bypass steam
         shell: pwsh
         run: |
