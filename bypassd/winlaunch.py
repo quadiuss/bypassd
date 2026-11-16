@@ -160,6 +160,8 @@ def resolve_cmd(cmd):
     cmd = list(cmd)
     if cmd and cmd[0] in ("@steam", "@roblox"):
         exe = find_steam() if cmd[0] == "@steam" else find_roblox()
+        if not exe and cmd[0] == "@roblox" and store_roblox_family():
+            sys.exit("bypass: " + store_roblox_note(store_roblox_family()))
         if not exe:
             what = "Steam" if cmd[0] == "@steam" else "Roblox (or Bloxstrap)"
             sys.exit(f"bypass: {what} is not installed where bypass looks for it.\n"
@@ -254,6 +256,29 @@ class WinReg:
                     self.w.SetValueEx(k, name, 0, v[1], v[0])
         self.refresh()
 
+    RUNONCE_KEY = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
+
+    def set_runonce(self, name, command):
+        with self.w.CreateKeyEx(self.w.HKEY_CURRENT_USER, self.RUNONCE_KEY, 0, self.w.KEY_SET_VALUE) as k:
+            self.w.SetValueEx(k, name, 0, self.w.REG_SZ, command)
+
+    def clear_runonce(self, name):
+        try:
+            with self.w.OpenKey(self.w.HKEY_CURRENT_USER, self.RUNONCE_KEY, 0, self.w.KEY_SET_VALUE) as k:
+                self.w.DeleteValue(k, name)
+        except OSError:
+            pass
+
+    def per_machine_policy(self):
+        """True if group policy makes proxy settings per-machine (HKCU changes are then ignored)."""
+        for path in (r"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings",):
+            try:
+                with self.w.OpenKey(self.w.HKEY_LOCAL_MACHINE, path) as k:
+                    return self.w.QueryValueEx(k, "ProxySettingsPerUser")[0] == 0
+            except OSError:
+                continue
+        return False
+
     @staticmethod
     def refresh():
         try:
@@ -286,29 +311,79 @@ class SystemProxy:
             return None
         return pid if pid and pid != os.getpid() and pid_alive(pid) else None
 
+    RUNONCE_NAME = "bypassd-restore-proxy"
+
+    def _load(self):
+        try:
+            with open(self.backup) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    def _still_ours(self, data):
+        """Is the current setting still the one this run set? (Another tool, such as a VPN
+        client, may have changed it meanwhile; then its setting must not be overwritten.)"""
+        port = data.get("port")
+        if port is None:
+            return True
+        now = self.reg.read()
+        server = (now.get("ProxyServer") or [None])[0]
+        return server == f"127.0.0.1:{port}"
+
+    def _restore(self, data):
+        if self._still_ours(data):
+            self.reg.write(data["values"])
+            restored = True
+        else:
+            restored = False
+        try:
+            os.unlink(self.backup)
+        except OSError:
+            pass
+        if hasattr(self.reg, "clear_runonce"):
+            self.reg.clear_runonce(self.RUNONCE_NAME)
+        return restored
+
     def recover(self):
         """Undo a setting left behind by a run that no longer exists. True if something was undone."""
         if not os.path.exists(self.backup) or self.holder():
             return False
-        try:
-            with open(self.backup) as fh:
-                saved = json.load(fh)["values"]
-        except (OSError, ValueError, KeyError):
-            os.unlink(self.backup)
+        data = self._load()
+        if not data or "values" not in data:
+            try:
+                os.unlink(self.backup)
+            except OSError:
+                pass
             return False
-        self.reg.write(saved)
-        os.unlink(self.backup)
-        return True
+        return self._restore(data)
 
-    def enable(self, port):
+    def notes(self):
+        """Things the user should know before the setting is changed."""
+        out = []
+        if hasattr(self.reg, "per_machine_policy") and self.reg.per_machine_policy():
+            out.append("a group policy makes proxy settings apply per machine, so this change may be "
+                       "ignored; programs that follow it will then not use bypass")
+        cur = self.reg.read()
+        if (cur.get("ProxyEnable") or [0])[0] == 1 and (cur.get("ProxyServer") or [""])[0]:
+            out.append(f"your proxy setting ({cur['ProxyServer'][0]}) is replaced while bypass runs "
+                       "and put back afterwards")
+        elif (cur.get("AutoConfigURL") or [""])[0]:
+            out.append("your automatic proxy script (PAC) is switched off while bypass runs "
+                       "and put back afterwards")
+        return out
+
+    def enable(self, port, restore_command=None):
         self.recover()
         if self.holder():
             raise RuntimeError("another bypass run is using the Windows proxy setting; close it first")
         saved = self.reg.read()
         tmp = self.backup + ".tmp"
         with open(tmp, "w") as fh:
-            json.dump({"pid": os.getpid(), "values": saved}, fh)
+            json.dump({"pid": os.getpid(), "port": port, "values": saved}, fh)
         os.replace(tmp, self.backup)
+        if restore_command and hasattr(self.reg, "set_runonce"):
+            # Reboot, sign-out or power loss while on: Windows runs this once at the next sign-in.
+            self.reg.set_runonce(self.RUNONCE_NAME, restore_command)
         self.reg.write({
             "ProxyEnable": [1, REG_DWORD],
             "ProxyServer": [f"127.0.0.1:{port}", REG_SZ],
@@ -318,18 +393,72 @@ class SystemProxy:
         })
 
     def disable(self):
-        try:
-            with open(self.backup) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+        data = self._load()
+        if not data or data.get("pid") not in (None, os.getpid()):
             return
-        if data.get("pid") not in (None, os.getpid()):
-            return
-        self.reg.write(data["values"])
-        try:
-            os.unlink(self.backup)
-        except OSError:
-            pass
+        if not self._restore(data):
+            print("bypass: another program changed the Windows proxy setting while bypass ran; "
+                  "left it as that program set it.", file=sys.stderr)
+
+
+def restore_command():
+    """Command line that undoes the proxy setting, for RunOnce (no console window if possible)."""
+    exe = sys.executable
+    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(w):
+        exe = w
+    return f'"{exe}" -m bypassd.cli off'
+
+
+def on_console_close(callback):
+    """Run callback when the console window is closed, or the user signs out or shuts down.
+    (Ctrl-C is handled by KeyboardInterrupt.) Returns a handle that must be kept alive."""
+    if not IS_WINDOWS:
+        return None
+    HANDLER = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)
+
+    def handler(event):
+        if event in (2, 5, 6):          # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+            try:
+                callback()
+            except Exception:           # noqa: BLE001 - never raise into Windows
+                pass
+        return 0                        # let Windows continue (close the process)
+
+    h = HANDLER(handler)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(h, True)
+    return h
+
+
+# ---- Microsoft Store Roblox: Store apps cannot connect to 127.0.0.1 unless exempted.
+
+STORE_PKG_KEY = (r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion"
+                 r"\AppModel\Repository\Packages")
+
+
+def store_roblox_family():
+    """Package family name of Roblox from the Microsoft Store, if installed for this user."""
+    if not IS_WINDOWS:
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STORE_PKG_KEY) as k:
+            i = 0
+            while True:
+                name = winreg.EnumKey(k, i)
+                i += 1
+                if name.upper().startswith("ROBLOXCORPORATION.ROBLOX_"):
+                    pkg, _, publisher = name.partition("__")
+                    return f"{pkg.split('_')[0]}_{publisher}"
+    except OSError:
+        return None
+
+
+def store_roblox_note(family):
+    return ("Roblox from the Microsoft Store cannot use bypass: Store apps are not allowed to\n"
+            "        connect to this PC's own proxy (127.0.0.1). Either install Roblox from roblox.com\n"
+            "        (recommended), or allow it once in an ADMINISTRATOR terminal:\n"
+            f"          CheckNetIsolation LoopbackExempt -a -n={family}")
 
 
 # ---------------------------------------------------------------------------- Tor
@@ -423,9 +552,16 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
+    close_handle = None
     try:
         if mode == "system":
-            sysproxy.enable(port)
+            for note in sysproxy.notes():
+                print(f"bypass: note: {note}.", file=sys.stderr)
+            fam = store_roblox_family()
+            if fam and (hold or "roblox" in name.lower()):
+                print("bypass: note: " + store_roblox_note(fam), file=sys.stderr)
+            sysproxy.enable(port, restore_command() if IS_WINDOWS else None)
+            close_handle = on_console_close(sysproxy.disable)
         if hold:
             print(f"bypass: on. Programs that follow the Windows proxy setting now use the bypass.\n"
                   f"        Start Roblox, Steam or a browser normally. Press Ctrl-C to turn it off.",
@@ -451,6 +587,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     finally:
         if mode == "system":
             sysproxy.disable()
+        del close_handle
         px.stop()
         if tor_proc is not None:
             tor_proc.kill()
@@ -482,12 +619,21 @@ def doctor(cfg_path):
     print(f"  {'ok ' if tor else '-- '}  tor.exe   " + ("--tor available" if tor else
           "optional, for --tor (Tor Expert Bundle from torproject.org)"))
     steam, roblox = find_steam(), find_roblox()
+    fam = store_roblox_family()
+    if fam:
+        print("  !!   Roblox (Microsoft Store) " + store_roblox_note(fam))
+    try:
+        if IS_WINDOWS and WinReg().per_machine_policy():
+            print("  !!   A group policy applies proxy settings per machine: `bypass on` and Steam/"
+                  "Roblox/Firefox may not use bypass. Browsers via `bypass chrome` still work.")
+    except OSError:
+        pass
     print(f"  {'ok ' if steam else '-- '}  Steam     {steam or 'not found (bypass steam needs it)'}")
     print(f"  {'ok ' if roblox else '-- '}  Roblox    {roblox or 'not found (bypass roblox needs it)'}")
     cfg = load_config(cfg_path)
     print(f"Config:  {cfg_path}  ({len(cfg.get('rules', []))} blocked sites, {len(cfg.get('apps') or {})} apps)")
     print(f"State:   {state_dir()}")
-    print(f"Command: {shutil.which('bypass') or 'not on PATH (pip/pipx install adds it)'}")
+    print(f"Command: {shutil.which('bypass') or 'not on PATH in this window (open a new terminal after installing)'}")
     print("\nAll set." if ok else "\nFix the item above, then try again.")
     return 0 if ok else 1
 

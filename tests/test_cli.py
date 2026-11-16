@@ -109,3 +109,43 @@ def test_summary_counts_and_hints(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "1 via decoy" in err and "1 via tunnel" in err and "unreachable" not in err.split("could")[0]
     assert "could not reach: c.test" in err and "--tor" in err
+
+
+# ---------------------------------------------------------------- Linux edge cases
+
+def test_install_hint_follows_distro(monkeypatch):
+    for fam, want in (("arch", "sudo pacman -S passt"), ("debian", "sudo apt install passt"),
+                      ("fedora", "sudo dnf install passt"), ("suse", "sudo zypper install passt")):
+        monkeypatch.setattr(cli, "distro_family", lambda f=fam: f)
+        assert cli.install_hint("passt") == want
+    monkeypatch.setattr(cli, "distro_family", lambda: "debian")
+    assert cli.install_hint("nss") == "sudo apt install libnss3-tools"
+
+
+def test_refuses_root(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda t: "/usr/bin/" + t)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.delenv("BYPASSD_ALLOW_ROOT", raising=False)
+    with pytest.raises(SystemExit, match="sudo"):
+        cli.require_tools()
+
+
+@pytest.mark.parametrize("files,expect", [
+    ({"/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1"}, "apparmor_restrict_unprivileged_userns=0"),
+    ({"/proc/sys/kernel/unprivileged_userns_clone": "0"}, "unprivileged_userns_clone=1"),
+    ({"/proc/sys/user/max_user_namespaces": "0"}, "max_user_namespaces"),
+    ({"/proc/self/status": "Name:\tx\nNoNewPrivs:\t1\n"}, "normal terminal"),
+])
+def test_userns_hint(monkeypatch, files, expect):
+    monkeypatch.setattr(cli, "_read", lambda p: files.get(p))
+    assert expect in cli.userns_hint()
+
+
+def test_snap_programs_are_refused(monkeypatch, tmp_path):
+    cfg = tmp_path / "c.json"
+    cfg.write_text('{"rules": []}')
+    monkeypatch.setattr(cli.shutil, "which", lambda t: "/snap/bin/firefox" if t == "firefox" else None)
+    monkeypatch.setattr(cli.os.path, "realpath", lambda p: "/usr/bin/snap" if p == "/snap/bin/firefox" else p)
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    with pytest.raises(SystemExit, match="Snap"):
+        cli.friendly_run(["firefox"], str(cfg))

@@ -60,5 +60,6 @@ with gzip.GzipFile(p, "wb", mtime=0) as fh:
     fh.write(buf.getvalue())
 PY
 cp release/windows/install.ps1 "$OUT/install-windows.ps1"
+"$REPO/release/build-bundles.sh" >/dev/null
 (cd "$OUT" && sha256sum -- * > SHA256SUMS)
 ls -l "$OUT"

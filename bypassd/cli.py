@@ -83,11 +83,20 @@ def default_config(path):
     p = user_config_path()
     if not os.path.exists(p):
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(defaults_path()) as fh:
-            base = json.load(fh)
+        base = load_defaults()
         base.setdefault("apps", winlaunch.default_apps() if IS_WINDOWS else copy.deepcopy(DEFAULT_APPS))
         save_config(p, base)
     return p
+
+
+def load_defaults():
+    """Built-in defaults. Read through importlib so it also works from a one-file .pyz bundle."""
+    try:
+        from importlib.resources import files
+        return json.loads(files("bypassd").joinpath("defaults.json").read_text())
+    except (OSError, ModuleNotFoundError, FileNotFoundError):
+        with open(defaults_path()) as fh:
+            return json.load(fh)
 
 
 def defaults_path():
@@ -182,6 +191,13 @@ nft add table inet bypassd 2>/dev/null
 nft add chain inet bypassd out '{{ type nat hook output priority -100; }}' 2>/dev/null
 nft add rule inet bypassd out meta mark 1 accept 2>/dev/null
 nft add rule inet bypassd out tcp dport 443 redirect to :{port} 2>/dev/null
+# Fail closed: without the redirect the program's traffic would go out unproxied.
+if ! nft list chain inet bypassd out 2>/dev/null | grep -q "redirect to :{port}"; then
+  echo "bypass: could not redirect traffic in the private network (nft failed); the program was NOT run." >&2
+  nft add table inet bypassd_probe 2>&1 | head -3 >&2
+  echo "        Is the nf_tables kernel module available? Try: sudo modprobe nf_tables" >&2
+  exit 3
+fi
 {udp_block}
 {pre}
 BYPASSD_HOSTDIAL={hostdial} PYTHONPATH={root} {python} -m bypassd.proxy --config {config} --state {state} --port {port} {proxy_log} &
@@ -197,6 +213,11 @@ fi
 {ready}
 # Drop back to your own user: the namespace's root is needed only for nft and mounts above,
 # and many apps (Firefox, Chromium, Steam) refuse to run as root.
+if ! unshare --user --map-user={uid} --map-group={gid} -- true 2>/dev/null; then
+  echo "bypass: cannot switch back to your own user inside the private network; the program was NOT run." >&2
+  echo {userns_hint} >&2
+  exit 3
+fi
 unshare --user --map-user={uid} --map-group={gid} -- "$@"
 rc=$?
 # grace period: the proxy must finish flushing verdicts before the namespace is torn down
@@ -347,13 +368,74 @@ def free_port():
         return s.getsockname()[1]
 
 
+PKG_NAMES = {   # tool package -> per-family package name where it differs
+    "nss": {"debian": "libnss3-tools", "fedora": "nss-tools", "suse": "mozilla-nss-tools"},
+    "libnotify": {"debian": "libnotify-bin"},
+}
+
+
+def distro_family():
+    ids = ""
+    try:
+        with open("/etc/os-release") as fh:
+            for line in fh:
+                if line.startswith(("ID=", "ID_LIKE=")):
+                    ids += " " + line.split("=", 1)[1].strip().strip('"').lower()
+    except OSError:
+        pass
+    for fam, keys in (("arch", ("arch", "cachyos", "manjaro", "endeavouros")),
+                      ("debian", ("debian", "ubuntu", "mint", "pop")),
+                      ("fedora", ("fedora", "rhel", "centos", "nobara", "bazzite")),
+                      ("suse", ("suse", "opensuse"))):
+        if any(k in ids for k in keys):
+            return fam
+    return ""
+
+
+def install_hint(pkg):
+    fam = distro_family()
+    name = PKG_NAMES.get(pkg, {}).get(fam, pkg)
+    return {"arch": f"sudo pacman -S {name}", "debian": f"sudo apt install {name}",
+            "fedora": f"sudo dnf install {name}", "suse": f"sudo zypper install {name}"
+            }.get(fam, f"install the package that provides it ({name})")
+
+
+def _read(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def userns_hint():
+    """Why unprivileged user namespaces might not work here, and what to do about it."""
+    if _read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
+        return ("        Your system (Ubuntu 24.04 or later?) restricts user namespaces through AppArmor.\n"
+                "        Allow them:  sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0\n"
+                "        (to keep it after reboot, put that setting in /etc/sysctl.d/60-bypass.conf)")
+    if _read("/proc/sys/kernel/unprivileged_userns_clone") == "0":
+        return "        Enable user namespaces:  sudo sysctl kernel.unprivileged_userns_clone=1"
+    if _read("/proc/sys/user/max_user_namespaces") == "0":
+        return "        Enable user namespaces:  sudo sysctl user.max_user_namespaces=15000"
+    status = _read("/proc/self/status") or ""
+    if "NoNewPrivs:\t1" in status:
+        return ("        bypass was started from a sandboxed program (no-new-privileges is set).\n"
+                "        Run it from a normal terminal instead.")
+    return "        Check that unprivileged user namespaces are enabled on this system."
+
+
 def require_tools():
     missing = []
-    for tool, pkg in (("pasta", "passt"), ("nft", "nftables"), ("openssl", "openssl")):
+    for tool, pkg in (("pasta", "passt"), ("nft", "nftables"), ("openssl", "openssl"),
+                      ("unshare", "util-linux")):
         if not shutil.which(tool):
-            missing.append(f"{tool} (install: sudo pacman -S {pkg})")
+            missing.append(f"{tool} (install: {install_hint(pkg)})")
     if missing:
         sys.exit("bypass: missing required tools:\n  " + "\n  ".join(missing))
+    if os.geteuid() == 0 and not os.environ.get("BYPASSD_ALLOW_ROOT"):
+        sys.exit("bypass: don't run bypass with sudo or as root; run it as your normal user.\n"
+                 "        (It needs no root, and programs started as root use root's settings.)")
 
 
 def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=None):
@@ -400,7 +482,7 @@ def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=Non
         dial_srv = hostdial.serve(dial_sock)
     except OSError:
         dial_srv, dial_sock = None, ""
-    script = RUN_SH.format(port=port, root=shlex.quote(ROOT), hostdial=shlex.quote(dial_sock), python=shlex.quote(sys.executable), config=shlex.quote(cfg_path),
+    script = RUN_SH.format(userns_hint=shlex.quote(userns_hint()), port=port, root=shlex.quote(ROOT), hostdial=shlex.quote(dial_sock), python=shlex.quote(sys.executable), config=shlex.quote(cfg_path),
                            proxy_log_file=shlex.quote(log_path or "/dev/null"),
                            state=shlex.quote(sd), system_trust=st, udp_block=udp,
                            trust_env=trust_env, proxy_log=proxy_log, nsfile=shlex.quote(nsfile),
@@ -632,6 +714,11 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     cfg = raw_config(cfg_path)
     if all_rule_domains(cfg):
         ensure_ca(cfg, state_dir(), quiet=True)
+    exe_path = os.path.realpath(shutil.which(cmd[0]) or cmd[0])
+    if exe_path.startswith("/snap/") or exe_path == "/usr/bin/snap":
+        sys.exit(f"bypass: {os.path.basename(cmd[0])} is a Snap package. Snaps cannot start inside bypass's\n"
+                 "        private network (their launcher needs real root). Install the .deb, Flatpak or\n"
+                 "        tarball version of the program instead.")
     browser_preflight(cmd, cfg)
     if BROWSERS.get(os.path.basename(cmd[0])) == "chromium":
         # A proxy the browser is configured with (e.g. --proxy-server in a flags file, as for
@@ -640,7 +727,7 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
         cmd = list(cmd) + ["--no-proxy-server"]
     use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
     if use_tor and not shutil.which("tor"):
-        sys.exit("bypass: --tor needs Tor installed (install: sudo pacman -S tor)")
+        sys.exit(f"bypass: --tor needs Tor installed (install: {install_hint('tor')})")
     eff = effective_config(cfg, app, use_tor)
     sd = state_dir()
     os.makedirs(sd, exist_ok=True)
@@ -718,6 +805,7 @@ Browsers (Firefox and Chromium keep their own certificate store):
 
 Other:
   bypass doctor                      check that everything needed is installed
+  bypass uninstall                   remove bypass (settings are kept)
   bypass help                        this text
 
 Options (put them before the command):  -v/--verbose  show the proxy log live
@@ -749,6 +837,7 @@ Apps:
 
 Other:
   bypass doctor                      check the setup
+  bypass uninstall                   remove bypass (settings are kept)
   Options before the program:  -v (log live)  --tor  --system (use the Windows proxy setting)
 Files: config {cfg}
        state  {state}
@@ -952,7 +1041,7 @@ def _nss_targets(which):
 
 def cmd_trust_browser(args):
     if not shutil.which("certutil"):
-        sys.exit("bypass: needs certutil (install: sudo pacman -S nss)")
+        sys.exit(f"bypass: needs certutil (install: {install_hint('nss')})")
     cfg = raw_config(default_config(args.config))
     crt, _, _ = ensure_ca(cfg, state_dir())
     for prof in _nss_targets(args.browser):
@@ -1007,6 +1096,28 @@ def cmd_selftest(args):
     return 0
 
 
+def namespace_selftest():
+    """Start a private network once, as `bypass` does, and report what fails."""
+    if os.geteuid() == 0:
+        return False, "running as root: run bypass as your normal user"
+    script = ("nft add table inet bypassd_test || { echo NFT; exit 1; }; "
+              f"unshare --user --map-user={os.getuid()} --map-group={os.getgid()} -- true "
+              "|| { echo USERNS; exit 1; }; echo OK")
+    try:
+        r = subprocess.run(["pasta", "--quiet", "--config-net", "--", "sh", "-c", script],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"pasta could not start: {e}"
+    out = r.stdout + r.stderr
+    if "OK" in r.stdout:
+        return True, "namespace, redirect rules and user switch all work"
+    if "NFT" in r.stdout:
+        return False, "nft does not work in the namespace (try: sudo modprobe nf_tables)"
+    if "USERNS" in r.stdout:
+        return False, "switching back to your user failed\n" + userns_hint()
+    return False, "pasta could not create the namespace: " + out.strip()[:200] + "\n" + userns_hint()
+
+
 def cmd_doctor(args):
     ok = True
     print("Required:")
@@ -1015,14 +1126,19 @@ def cmd_doctor(args):
                            ("openssl", "openssl", "creates the local certificate authority")):
         have = shutil.which(tool)
         ok &= bool(have)
-        print(f"  {'ok ' if have else 'MISSING'}  {tool:9} {why}" + ("" if have else f"  -> sudo pacman -S {pkg}"))
+        print(f"  {'ok ' if have else 'MISSING'}  {tool:9} {why}" + ("" if have else f"  -> {install_hint(pkg)}"))
     print("Optional:")
     for tool, pkg, why in (("tor", "tor", "--tor exit for sites the local trick cannot reach"),
                            ("certutil", "nss", "trust-browser for Firefox/Chromium"),
                            ("flatpak", "flatpak", "Flatpak apps such as Sober"),
                            ("notify-send", "libnotify", "desktop notifications on errors")):
         have = shutil.which(tool)
-        print(f"  {'ok ' if have else '-- '}  {tool:11} {why}" + ("" if have else f"  -> sudo pacman -S {pkg}"))
+        print(f"  {'ok ' if have else '-- '}  {tool:11} {why}" + ("" if have else f"  -> {install_hint(pkg)}"))
+    if ok:
+        print("Private network test:")
+        works, detail = namespace_selftest()
+        ok &= works
+        print(f"  {'ok ' if works else 'FAILED'}  {detail}")
     path = default_config(getattr(args, "config", None))
     cfg = raw_config(path)
     print(f"Config:  {path}  ({len(cfg.get('rules', []))} blocked sites, {len(cfg.get('apps') or {})} apps)")

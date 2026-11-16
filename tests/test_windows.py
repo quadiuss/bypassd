@@ -19,9 +19,20 @@ USER_SETTING = {"ProxyEnable": [0, REG_DWORD], "ProxyServer": ["corp:3128", REG_
 
 
 class FakeReg:
-    def __init__(self, values):
+    def __init__(self, values, per_machine=False):
         self.values = dict(values)
         self.history = []
+        self.runonce = {}
+        self.per_machine = per_machine
+
+    def set_runonce(self, name, cmd):
+        self.runonce[name] = cmd
+
+    def clear_runonce(self, name):
+        self.runonce.pop(name, None)
+
+    def per_machine_policy(self):
+        return self.per_machine
 
     def read(self):
         return dict(self.values)
@@ -212,3 +223,41 @@ def test_cli_windows_dispatch(monkeypatch, tmp_path):
     assert calls[1] == ([], True)
     assert calls[2] == (["chrome", "https://krunker.io"], None)
     assert calls[3] == (["@steam"], None)
+
+
+def test_other_tool_changed_setting_is_left_alone(tmp_path, capsys):
+    """W1: a VPN client set its own proxy while bypass ran: do not overwrite it on exit."""
+    reg = FakeReg(USER_SETTING)
+    sp = SystemProxy(str(tmp_path), reg)
+    sp.enable(4321)
+    reg.values["ProxyServer"] = ["127.0.0.1:7890", REG_SZ]       # e.g. Clash took over
+    sp.disable()
+    assert reg.values["ProxyServer"] == ["127.0.0.1:7890", REG_SZ]
+    assert not os.path.exists(sp.backup)
+    assert "another program changed" in capsys.readouterr().err
+
+
+def test_runonce_safety_net_set_and_cleared(tmp_path):
+    """W2: while on, a RunOnce entry restores the setting after a reboot; removed on exit."""
+    reg = FakeReg(USER_SETTING)
+    sp = SystemProxy(str(tmp_path), reg)
+    sp.enable(4321, restore_command='"pythonw.exe" -m bypassd.cli off')
+    assert reg.runonce[SystemProxy.RUNONCE_NAME].endswith("bypassd.cli off")
+    sp.disable()
+    assert reg.runonce == {}
+    assert reg.values == USER_SETTING
+
+
+def test_notes_warn_about_policy_and_existing_proxy(tmp_path):
+    """W4/W5."""
+    reg = FakeReg({**USER_SETTING, "ProxyEnable": [1, REG_DWORD]}, per_machine=True)
+    notes = SystemProxy(str(tmp_path), reg).notes()
+    assert any("group policy" in n for n in notes)
+    assert any("corp:3128" in n for n in notes)
+    reg = FakeReg(USER_SETTING)        # disabled manual proxy, but a PAC script is set
+    assert any("PAC" in n for n in SystemProxy(str(tmp_path), reg).notes())
+
+
+def test_store_roblox_note_names_the_package():
+    note = winlaunch.store_roblox_note("ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr")
+    assert "CheckNetIsolation LoopbackExempt -a -n=ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr" in note
