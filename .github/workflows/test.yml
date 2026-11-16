@@ -195,7 +195,7 @@ jobs:
           (Get-Command bypass).Source
           bypass doctor
           bypass block example.com --split
-          bypass curl.exe -s -o NUL -w "%{http_code}`n" https://example.com/
+          bypass curl.exe -s -o NUL -w "HTTP %{http_code}" https://example.com/
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt"); $log
           if (-not ($log -match 'example.com:443 -> split')) { exit 1 }

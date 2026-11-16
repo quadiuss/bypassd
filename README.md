@@ -77,6 +77,9 @@ Limits on Windows:
   one-line admin alternative).
 - A group policy that makes proxy settings per-machine (some managed PCs)
   stops `bypass on`; `bypass chrome` and other flag/env programs still work.
+- `bypass` is a `.cmd` file, so `cmd.exe` reads its arguments first: an
+  argument containing a line break is cut there, and `%NAME%` pairs are
+  expanded. Ordinary program names, URLs and options are unaffected.
 
 ## Linux requirements and limits
 
