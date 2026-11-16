@@ -259,6 +259,7 @@ class Cache:
 
     def __init__(self, path, ttl=600):
         self.path, self.ttl = path, ttl
+        self.lock = threading.RLock()   # proxy threads read and write concurrently
         self.data = {}
         try:
             with open(path) as fh:
@@ -267,7 +268,8 @@ class Cache:
             self.data = {}
 
     def get(self, key):
-        e = self.data.get(key)
+        with self.lock:
+            e = self.data.get(key)
         if e and time.time() - e["t"] < e.get("ttl", self.ttl):
             return e["v"]
         return None
@@ -276,19 +278,33 @@ class Cache:
         entry = {"t": time.time(), "v": value}
         if ttl is not None:
             entry["ttl"] = ttl
-        self.data[key] = entry
-        self._save()
-
-    def delete(self, key):
-        if self.data.pop(key, None) is not None:
+        with self.lock:
+            self.data[key] = entry
             self._save()
 
+    def delete(self, key):
+        with self.lock:
+            if self.data.pop(key, None) is not None:
+                self._save()
+
     def _save(self):
+        # Caller holds the lock. Serialize a snapshot: another thread changing the dict while
+        # json.dump walks it raised "dictionary changed size during iteration".
+        text = json.dumps(dict(self.data))
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w") as fh:
-            json.dump(self.data, fh)
-        os.replace(tmp, self.path)
+            fh.write(text)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:      # Windows: another process has the file open briefly
+                time.sleep(0.05 * (attempt + 1))
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def direct_status(ip, port, host, timeout=6, mark=1):

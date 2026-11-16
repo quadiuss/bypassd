@@ -400,3 +400,26 @@ def test_explicit_split_rule(tmp_path):
     p = Policy(cfg, str(tmp_path / "v.json"), split_probe=lambda *a: pytest.fail("no probing"))
     d = p.decide("www.example.com", "93.184.215.14")
     assert (d.mode, d.ip, d.via) == ("split", "93.184.215.14", "head8")
+
+
+def test_cache_survives_concurrent_writers(tmp_path):
+    """Regression: saving while another thread added entries raised
+    'dictionary changed size during iteration' (seen on Windows with Steam)."""
+    from bypassd.probe import Cache
+    c = Cache(str(tmp_path / "v.json"))
+    errors = []
+
+    def writer(n):
+        try:
+            for i in range(300):
+                c.put(f"h{n}-{i}:443", {"mode": "split"})
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=writer, args=(n,)) for n in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors
+    assert len(Cache(str(tmp_path / "v.json")).data) == 2400

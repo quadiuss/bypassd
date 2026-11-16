@@ -531,6 +531,25 @@ def summarize(log_path, rc=0):
         print(f"bypass: details in {log_path}", file=sys.stderr)
 
 
+APP_LOGS = {
+    # Roblox (Sober) keeps only its latest log; a copy per run lets a failed join or server hop
+    # be matched against the proxy log afterwards.
+    "org.vinegarhq.Sober": "~/.var/app/org.vinegarhq.Sober/data/sober/appData/logs/*.log",
+}
+
+
+def keep_app_logs(cmd, run_dir, since):
+    import glob
+    for marker, pattern in APP_LOGS.items():
+        if marker in cmd:
+            for f in glob.glob(os.path.expanduser(pattern)):
+                try:
+                    if os.path.getmtime(f) >= since - 5:
+                        shutil.copy2(f, os.path.join(run_dir, "app-" + os.path.basename(f)))
+                except OSError:
+                    pass
+
+
 def notify(title, body):
     if not sys.stderr.isatty() and shutil.which("notify-send"):
         subprocess.run(["notify-send", "-a", "bypass", title, body], capture_output=True)
@@ -540,7 +559,10 @@ BROWSERS = {
     "firefox": "firefox", "firefox-esr": "firefox", "librewolf": "firefox", "floorp": "firefox",
     "zen-browser": "firefox", "chromium": "chromium", "google-chrome": "chromium",
     "google-chrome-stable": "chromium", "brave": "chromium", "brave-browser": "chromium",
-    "helium-browser": "chromium", "vivaldi": "chromium", "vivaldi-stable": "chromium",
+    "helium-browser": "chromium", "helium": "chromium", "vivaldi": "chromium",
+    "vivaldi-stable": "chromium", "thorium-browser": "chromium", "microsoft-edge": "chromium",
+    "microsoft-edge-stable": "chromium", "opera": "chromium", "brave-browser-stable": "chromium",
+    "ungoogled-chromium": "chromium", "cromite": "chromium",
 }
 
 
@@ -611,6 +633,11 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     if all_rule_domains(cfg):
         ensure_ca(cfg, state_dir(), quiet=True)
     browser_preflight(cmd, cfg)
+    if BROWSERS.get(os.path.basename(cmd[0])) == "chromium":
+        # A proxy the browser is configured with (e.g. --proxy-server in a flags file, as for
+        # ciadpi) would send its traffic around bypass, to an address that does not exist in
+        # the private network. The last flag wins over earlier ones and over flags files.
+        cmd = list(cmd) + ["--no-proxy-server"]
     use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
     if use_tor and not shutil.which("tor"):
         sys.exit("bypass: --tor needs Tor installed (install: sudo pacman -S tor)")
@@ -641,6 +668,7 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     name = label or os.path.basename(cmd[0])
     extras = [x for x, on in (("desync", bool(desync)), ("Tor", use_tor)) if on]
     print(f"bypass: starting {name}" + (f" (with {' + '.join(extras)})" if extras else ""), file=sys.stderr)
+    started = time.time()
     try:
         rc = launch(cmd, eff, eff_path, pre=pre, ready=ready, verbose=verbose, log_path=log_path)
     finally:
@@ -650,6 +678,7 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
             os.unlink(os.path.join(run_dir, ".active"))
         except OSError:
             pass
+    keep_app_logs(cmd, run_dir, started)
     if not verbose:
         summarize(log_path, rc)
     if rc not in (0, 130):

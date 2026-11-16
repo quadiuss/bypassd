@@ -32,7 +32,7 @@ from .policy import DEFAULTS, load_config
 IS_WINDOWS = sys.platform == "win32"
 
 CHROMIUM = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe",
-            "helium.exe", "thorium.exe", "yandex.exe"}
+            "helium.exe", "thorium.exe", "yandex.exe", "cromite.exe"}
 SYSTEM_PROXY_APPS = {"firefox.exe", "zen.exe", "librewolf.exe", "floorp.exe", "waterfox.exe",
                      "steam.exe", "robloxplayerbeta.exe", "robloxplayerlauncher.exe",
                      "bloxstrap.exe", "fishstrap.exe", "roblox.exe"}
@@ -112,6 +112,14 @@ KNOWN = {
                 r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe"],
     "zen": [r"%ProgramFiles%\Zen Browser\zen.exe", r"%LOCALAPPDATA%\Zen Browser\zen.exe"],
     "librewolf": [r"%ProgramFiles%\LibreWolf\librewolf.exe"],
+    # Helium (imput): per-user install next to its profile in %LOCALAPPDATA%\imput\Helium
+    "helium": [r"%LOCALAPPDATA%\imput\Helium\Application\helium.exe",
+               r"%LOCALAPPDATA%\imput\Helium\Application\chrome.exe",
+               r"%ProgramFiles%\imput\Helium\Application\helium.exe",
+               r"%ProgramFiles%\imput\Helium\Application\chrome.exe"],
+    "ungoogled-chromium": [r"%LOCALAPPDATA%\Chromium\Application\chrome.exe"],
+    "chromium": [r"%LOCALAPPDATA%\Chromium\Application\chrome.exe"],
+    "thorium": [r"%LOCALAPPDATA%\Thorium\Application\thorium.exe"],
 }
 KNOWN["edge"] = KNOWN["msedge"]
 
@@ -128,7 +136,23 @@ def locate(name):
         return find_steam()
     if key == "roblox":
         return find_roblox()
-    return _first_existing(*KNOWN.get(key, []))
+    return _first_existing(*KNOWN.get(key, [])) or _app_path(key)
+
+
+def _app_path(key):
+    """Windows' "App Paths" registry, where installers register programs by name."""
+    if not IS_WINDOWS:
+        return None
+    import winreg
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{key}.exe") as k:
+                exe = os.path.expandvars(winreg.QueryValueEx(k, "")[0].strip('"'))
+                if os.path.isfile(exe):
+                    return exe
+        except OSError:
+            continue
+    return None
 
 
 def resolve_cmd(cmd):
@@ -395,8 +419,8 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://127.0.0.1:{port}"
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
     if mode == "flag":
-        cmd = cmd[:1] + [f"--proxy-server=socks5://127.0.0.1:{port}",
-                         "--proxy-bypass-list=<-loopback>"] + cmd[1:]
+        # Last on the command line, so it wins over a --proxy-server the user passed or set up.
+        cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
     try:

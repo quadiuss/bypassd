@@ -35,7 +35,7 @@ def set_log_stream(stream):
 
 def log(*a):
     with LOG_LOCK:
-        print("[bypassd]", *a, file=_LOG_STREAM or sys.stderr, flush=True)
+        print(time.strftime("%H:%M:%S"), "[bypassd]", *a, file=_LOG_STREAM or sys.stderr, flush=True)
 
 
 def orig_dst(c):
@@ -210,7 +210,10 @@ class Proxy:
         later = order[order.index(strategy) + 1:] if strategy in order else []
         sni = self._sni_of(hello)
         up, first, used = None, b"", strategy
-        for used in [strategy] + later[:2]:
+        # The network resets a small share of splits at random: try the cached strategy twice
+        # before moving to a slower one, so one unlucky reset does not slow every later
+        # connection to this host for the next hour.
+        for used in [strategy, strategy] + later[:2]:
             try:
                 up = split_socket(ip, port, used, timeout=10)
                 send_split(up, hello, sni, used)
