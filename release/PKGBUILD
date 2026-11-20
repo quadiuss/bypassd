@@ -1,6 +1,6 @@
 # Maintainer: Your Name <you@example.com>
 pkgname=bypassd
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc="Run any program so SNI-filtered sites work for it, without a VPN (rootless netns + per-site TLS split)"
 arch=('any')

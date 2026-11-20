@@ -1,6 +1,7 @@
 # bypass 0.5 plan: fast first connections, native game traffic, capture for every program
 
-Status: Phase 1 and the Phase 2.1 test mode are implemented in 0.5.0 (see section 5); the rest is a proposal. Written 2026-11-20 from the Roblox logs of
+Status: Phase 1 and the Phase 2.1 test mode are implemented in 0.5.0 (see section 5); hop diagnostics in
+0.5.1 (section 6); the rest is a proposal. Written 2026-11-20 from the Roblox logs of
 2026-11-18/19 (saved by bypass in `~/.local/state/bypassd/runs/*/app-*.log`) and
 measurements on IISc Wi-Fi.
 
@@ -155,3 +156,30 @@ and pre-warming keep that case rare.
 
 Still open: F2 (game UDP silent after a hop). Phase 1 does not touch UDP. Next step: one
 Roblox session with `bypass --host-net sober` and a few portal hops.
+
+## 6. F2 re-examined (0.5.1, 2026-11-20 evening)
+
+- `bypass --host-net sober`: 2 of 2 hops held. The default namespace on 0.5.0 also held 6 of 6
+  hops the same day (run 20261120-201043: 5 hops, one to 128.116.47.33; plus one in a later
+  session). All recorded failures are from 0.3/0.4 runs (about 5 of 11 hops). So host-net
+  working does not prove pasta is the cause; F2 is not reproduced on 0.5.0 and its cause is open.
+- pasta 2026_10_02 was tested against every hop pattern seen: same server IP on a new port,
+  back to the old port, a new local port each join, a server streaming after the hop
+  (499/500 delivered), ICMP errors, concurrent TCP load. All worked. Two real pasta limits were
+  found, neither matching "accepted, then silence": (a) a host process already using the app's
+  local UDP port makes pasta drop the whole flow (the handshake would fail too); (b) replies
+  from a different source port are dropped when the app's local port is 32768-60999.
+- Phase 2.2 (cgroup capture) was checked for feasibility without root and works (redirect,
+  original destination, v4/v6, proxy not redirected). Two design constraints: the root rule
+  stores the cgroup id at load time, so a recreated slice silently stops matching (needs a
+  persistent slice, reload at login and a per-launch canary); `flatpak run` always moves the app
+  to its own scope, so bypass must move its processes back. It is now an opt-in for native UDP
+  and speed, not the F2 fix, and is not built yet.
+
+0.5.1 adds the diagnostics to settle F2 if it comes back:
+- pasta always logs warnings to `<run>/pasta.log` (capped at 1 MiB).
+- `bypass --debug-net ...` logs every pasta flow (capped at 32 MiB); pasta's messages are kept off
+  the terminal.
+- After a Roblox run, bypass prints how many game servers were joined and whether any
+  connection was lost (also saved as `<run>/hops.txt`), and for a lost one whether pasta
+  dropped packets or the packets stopped upstream. `--host-net` runs keep Sober's log too.

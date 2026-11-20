@@ -442,7 +442,7 @@ def require_tools():
                  "        (It needs no root, and programs started as root use root's settings.)")
 
 
-def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=None):
+def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=None, debug_net=False):
     """Run cmd in a rootless namespace whose HTTPS goes through the proxy. Returns the exit code."""
     require_tools()
     sd = state_dir()
@@ -508,7 +508,22 @@ def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=Non
         stop["sig"] = signum
 
     old_handlers = {sg: signal.signal(sg, on_signal) for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-    proc = subprocess.Popen(["pasta", "--quiet", "--config-net", "--", "bash", path, *cmd])
+    inner = ["bash", path, *cmd]
+    pasta_err = None
+    if debug_net and log_path:
+        # In debug mode pasta also prints every log line on its stderr, which the program
+        # inherits. pasta's lines are in pasta.log already, so pasta's stderr goes nowhere and the
+        # program reopens the terminal itself. (pasta closes extra fds, so the terminal is passed
+        # by name.) Not on a terminal (desktop launcher): leave stderr as it is.
+        try:
+            tty = os.ttyname(2)
+        except OSError:
+            tty = None
+        if tty:
+            inner = ["bash", "-c", 'exec 2>"$0"; exec "$@"', tty, *inner]
+            pasta_err = subprocess.DEVNULL
+    proc = subprocess.Popen(["pasta", *pasta_log_args(log_path, debug_net), "--config-net",
+                             "--", *inner], stderr=pasta_err)
     try:
         while proc.poll() is None:
             if stop["sig"] is not None:
@@ -585,6 +600,105 @@ def effective_config(cfg, app=None, tor=False):
     return eff
 
 
+def pasta_log_args(log_path, debug_net=False):
+    """pasta's own log in the run folder: warnings only (capped) by default; with --debug-net one
+    line per network flow, so a lost game connection shows whether pasta dropped its packets."""
+    if not log_path:
+        return ["--quiet"]
+    f = os.path.join(os.path.dirname(log_path), "pasta.log")
+    if debug_net:
+        return ["-d", "--log-file", f, "--log-size", str(32 << 20)]
+    return ["--quiet", "--log-file", f, "--log-size", str(1 << 20)]
+
+
+# Messages pasta 2026_10_02 prints when it fails to carry a flow's packets.
+PASTA_DROP = re.compile(r"Couldn't open flow specific socket|Dropping datagram with no flow|"
+                        r"Couldn't connect flow socket|Can't set up socket: .*drop|"
+                        r"Failed to discard datagram|Error receiving datagrams|Flow table full|"
+                        r"\S+ dropped\b")
+PASTA_DEBUG = re.compile(r"Flow \d+ \((?:NEW|INI|TGT)\)")
+
+
+def _game_joins(path):
+    """[(joined_at, server, server_ips, lost_at)], hop count for one Roblox log."""
+    joins, hops = [], 0
+    with open(path, errors="replace") as fh:
+        for ln in fh:
+            t = ln[11:19]
+            if "! Joining game" in ln:
+                joins.append({"t": t, "server": None, "ips": set(), "lost": None})
+                continue
+            if "SessionTransitionFSM] Teleported." in ln:
+                hops += 1
+                continue
+            m = (re.search(r"Connection accepted from (\S+)", ln)
+                 or re.search(r"Connected to server at (\S+)", ln))
+            if m:
+                if not joins:             # log without "Joining game" lines
+                    joins.append({"t": t, "server": None, "ips": set(), "lost": None})
+                j = joins[-1]
+                addr = m.group(1)
+                j["ips"].add(re.split(r"[|]|:(?=\d+$)", addr)[0])
+                if "accepted" in ln or not j["server"]:
+                    j["server"] = addr
+                continue
+            if joins and joins[-1]["lost"] is None and ("AckTimeout" in ln or "ID_CONNECTION_LOST" in ln):
+                joins[-1]["lost"] = t
+    return joins, hops
+
+
+def hop_report(run_dir):
+    """Roblox game server joins and hops from the app logs copied into run_dir, and whether each
+    held. Returns printable lines ([] when there is nothing to say); also saved as hops.txt."""
+    import glob
+    joins, hops = [], 0
+    for f in sorted(glob.glob(os.path.join(run_dir, "app-*.log"))):
+        try:
+            j, h = _game_joins(f)
+        except OSError:
+            continue
+        joins += j
+        hops += h
+    if not joins:
+        return []
+    lost = [j for j in joins if j["lost"]]
+    out = [f"Roblox: joined {len(joins)} game server(s), {hops} server hop(s); "
+           + (f"{len(lost)} connection(s) lost." if lost else "every connection held.")]
+    pasta_log = os.path.join(run_dir, "pasta.log")
+    lines, debug = [], False
+    try:
+        with open(pasta_log, errors="replace") as fh:
+            lines = fh.read().splitlines()
+        debug = any(PASTA_DEBUG.search(ln) for ln in lines)
+    except OSError:
+        pass
+    for j in lost:
+        out.append(f"  joined {j['server'] or 'a server'} at {j['t']} UTC, "
+                   f"connection lost at {j['lost']} UTC")
+        if not lines and not os.path.exists(pasta_log):
+            continue                     # --host-net run: no pasta involved
+        # pasta lines about this server: its address, or a flow number that carried it.
+        flows = {m.group(1) for ln in lines if any(ip in ln for ip in j["ips"])
+                 for m in [re.search(r"Flow (\d+) ", ln)] if m}
+        drops = [ln for ln in lines if PASTA_DROP.search(ln) and (
+            any(ip in ln for ip in j["ips"]) or any(f"Flow {n} " in ln for n in flows))]
+        if drops:
+            out.append(f"  pasta dropped this server's packets ({len(drops)} times; see {pasta_log}):"
+                       " bypass's private network is at fault.")
+        elif debug:
+            out.append("  pasta logged no problem with this server: its packets most likely stopped"
+                       " before reaching this PC (campus network or Roblox).")
+        else:
+            out.append("  To see whether bypass's private network caused it, run once with:"
+                       "  bypass --debug-net sober")
+    try:
+        with open(os.path.join(run_dir, "hops.txt"), "w") as fh:
+            fh.write("\n".join(out) + "\n")
+    except OSError:
+        pass
+    return out
+
+
 def summarize(log_path, rc=0):
     """One-paragraph summary of what the proxy did, from its log."""
     try:
@@ -634,6 +748,12 @@ def keep_app_logs(cmd, run_dir, since):
     for marker, pattern in APP_LOGS.items():
         if marker in cmd:
             for f in glob.glob(os.path.expanduser(pattern)):
+                m = re.search(r"_(\d{8}T\d{6})Z_", os.path.basename(f))
+                if m:   # Sober names each log by its start time (UTC): only this run's
+                    import calendar
+                    st = calendar.timegm(time.strptime(m.group(1), "%Y%m%dT%H%M%S"))
+                    if st < since - 5:
+                        continue
                 try:
                     if os.path.getmtime(f) >= since - 5:
                         shutil.copy2(f, os.path.join(run_dir, "app-" + os.path.basename(f)))
@@ -716,15 +836,21 @@ def browser_preflight(cmd, cfg):
 
 
 def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None, system=False,
-                 host_net=False):
+                 host_net=False, debug_net=False):
     if host_net and not IS_WINDOWS:
         # Test/compatibility mode: the program stays on the normal network (no namespace, no
         # pasta); its HTTPS reaches the proxy through proxy environment variables.
         use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
         print("bypass: --host-net: only programs that honour HTTPS_PROXY are covered; "
               "everything else, including game traffic, uses the normal network.", file=sys.stderr)
-        return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
-                             verbose=verbose, label=label, sd=state_dir(), host_net=True)
+        started, info = time.time(), {}
+        rc = winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
+                           verbose=verbose, label=label, sd=state_dir(), host_net=True, info=info)
+        if info.get("run_dir"):
+            keep_app_logs(cmd, info["run_dir"], started)
+            for ln in hop_report(info["run_dir"]):
+                print("bypass: " + ln, file=sys.stderr)
+        return rc
     if IS_WINDOWS:
         use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
         return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
@@ -775,7 +901,8 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     print(f"bypass: starting {name}" + (f" (with {' + '.join(extras)})" if extras else ""), file=sys.stderr)
     started = time.time()
     try:
-        rc = launch(cmd, eff, eff_path, pre=pre, ready=ready, verbose=verbose, log_path=log_path)
+        rc = launch(cmd, eff, eff_path, pre=pre, ready=ready, verbose=verbose, log_path=log_path,
+                    debug_net=debug_net)
     finally:
         if use_tor:
             save_tor_cache(run_dir, sd)
@@ -784,6 +911,8 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
         except OSError:
             pass
     keep_app_logs(cmd, run_dir, started)
+    for ln in hop_report(run_dir):
+        print("bypass: " + ln, file=sys.stderr)
     if not verbose:
         summarize(log_path, rc)
     if rc not in (0, 130):
@@ -829,6 +958,8 @@ Other:
 Options (put them before the command):  -v/--verbose  show the proxy log live
                                         --host-net  no private network: the program's HTTPS
                                           goes to bypass via HTTPS_PROXY (test/compat mode)
+                                        --debug-net  log every network flow of the private
+                                          network (to diagnose lost game connections)
                                         --tor / --no-tor   override an app's Tor setting
 Files: config {cfg}
        state  {state}
@@ -1241,7 +1372,7 @@ def build_parser():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # leading options shared by the friendly launcher
-    verbose, tor, config, system, host_net = False, None, None, False, False
+    verbose, tor, config, system, host_net, debug_net = False, None, None, False, False, False
     while argv and argv[0].startswith("-") and argv[0] != "--":
         a = argv.pop(0)
         if a in ("-v", "--verbose"):
@@ -1254,6 +1385,8 @@ def main(argv=None):
             system = True
         elif a == "--host-net":
             host_net = True
+        elif a == "--debug-net":
+            debug_net = True
         elif a == "--config" and argv:
             config = argv.pop(0)
         elif a.startswith("--config="):
@@ -1300,14 +1433,17 @@ def main(argv=None):
         cmd = argv[1:]
         if not cmd:
             sys.exit("usage: bypass -- COMMAND [ARGS...]")
-        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net)
+        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net,
+                            debug_net=debug_net)
     apps = raw_config(cfg_path).get("apps") or {}
     if head.lower() in apps:
         app = apps[head.lower()]
         return friendly_run(list(app["cmd"]) + argv[1:], cfg_path, app=app, tor=tor,
-                            verbose=verbose, label=head.lower(), system=system, host_net=host_net)
+                            verbose=verbose, label=head.lower(), system=system, host_net=host_net,
+                            debug_net=debug_net)
     if shutil.which(head) or os.path.isfile(head) or (IS_WINDOWS and winlaunch.locate(head)):
-        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net)
+        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net,
+                            debug_net=debug_net)
     sys.exit(f"bypass: '{head}' is not a bypass command, a saved app, or a program on your PATH.\n"
              "        See: bypass help")
 

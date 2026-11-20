@@ -507,13 +507,15 @@ def _log_to(path, verbose):
 
 
 def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, hold=False,
-        reg=None, sd=None, host_net=False):
+        reg=None, sd=None, host_net=False, info=None):
     """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
     keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
     from .frontproxy import FrontProxy
     sd = sd or state_dir()
     os.makedirs(sd, exist_ok=True)
     run_dir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=_runs(sd))
+    if info is not None:
+        info["run_dir"] = run_dir
     log_path = os.path.join(run_dir, "proxy.log")
     logfh = _log_to(log_path, verbose)
     _write_last(sd, log_path)

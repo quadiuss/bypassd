@@ -109,6 +109,12 @@ bypass remove-app myapp
   instead of a private one; only its HTTPS goes through bypass, through the
   `HTTPS_PROXY` variable. Use it to test whether a problem comes from the
   private network (for example game traffic after a Roblox server hop).
+- After a Roblox run, bypass says how many game servers you joined and
+  whether any connection was lost. If one was, run once with
+  `bypass --debug-net sober`: the next lost connection is then reported as
+  either "pasta dropped packets" (bypass's private network is at fault) or
+  "the server's packets stopped before reaching this PC" (campus network or
+  Roblox). Logs stay in `~/.local/state/bypassd/runs/`.
 - Tor exits can see the traffic they carry, like any relay; HTTPS keeps the
   content encrypted end to end.
 
