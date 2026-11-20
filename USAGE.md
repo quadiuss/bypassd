@@ -43,20 +43,24 @@ normally (or Ctrl-C) and everything `bypass` started stops with it.
 
 ### How a blocked site is reached (no Tor needed for most)
 
-For each site, `bypass` tries the cheapest method that works, verifies it, and
-remembers the result for an hour:
+For each new site, `bypass` tries every method **at the same time** and uses the
+first one that works, usually in a third of a second:
 
 1. **Direct**: the site works normally (then nothing is changed).
 2. **Split**: the network blocks sites by inspecting the start of the encrypted
-   connection. `bypass` splits that first message into pieces the inspector
-   does not reassemble. The site then answers with its own real certificate,
-   at full speed. This is what makes Steam, Krunker, Roblox and
-   `api.steampowered.com` work without Tor.
-3. **Local relay**: a fallback for sites that refuse the split. Your browser
-   or app then trusts `bypass`'s certificate (see Browsers below).
-4. **Tor** (only with `--tor`): the last resort, for sites that refuse all of
-   the above. Slower, and some sites refuse Tor exits (for example Epic Games
-   and minecraft.net).
+   connection. `bypass` sends that first message in pieces the inspector does
+   not reassemble. The site answers with its own real certificate, at full
+   speed. This is what makes Steam, Krunker and Roblox work without Tor.
+3. **Local relay**: a fallback for sites that refuse the split (Linux).
+4. **Tor** (only with `--tor`): the last resort.
+
+Every method that wins is also checked against the public certificate
+authorities, so a network that answers with its own certificate (as the campus
+network does for some sites) is never chosen.
+
+The answer is remembered **per network** (campus Wi-Fi and home Wi-Fi are kept
+apart) for 7 days, and the sites you used before are re-tested in the
+background when `bypass` starts, so programs rarely wait at all.
 
 Sites on your list are handled this way automatically. Sites not on the list
 are checked once, and handled the same way if the network blocks them.
@@ -99,9 +103,12 @@ bypass remove-app myapp
   an unblocked connection).
 - Game traffic (UDP) is never sent through the proxy or Tor.
 - A split adds well under a tenth of a second to starting each new connection
-  to such a site: the pieces are sent from outside the private network, where
-  they stay separate. Connections that are already open run at full speed,
-  and stay open however long they sit idle.
+  to such a site. Connections that are already open run at full speed, and
+  stay open however long they sit idle.
+- `bypass --host-net <program>` (Linux) runs the program on the normal network
+  instead of a private one; only its HTTPS goes through bypass, through the
+  `HTTPS_PROXY` variable. Use it to test whether a problem comes from the
+  private network (for example game traffic after a Roblox server hop).
 - Tor exits can see the traffic they carry, like any relay; HTTPS keeps the
   content encrypted end to end.
 

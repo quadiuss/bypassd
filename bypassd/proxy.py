@@ -18,7 +18,8 @@ import time
 
 from . import sni as sniparse
 from .ca import LeafIssuer
-from .policy import Policy, load_config
+from .policy import Decision, Policy, load_config, match_rule
+from .race import DEFAULT_PLAN, race
 from .probe import SPLIT_STRATEGIES, _mark
 from .socks5 import connect as socks_connect
 
@@ -44,6 +45,12 @@ def orig_dst(c):
         return socket.inet_ntop(socket.AF_INET6, raw[8:24]), struct.unpack("!H", raw[2:4])[0]
     raw = c.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
     return socket.inet_ntoa(raw[4:8]), struct.unpack("!H", raw[2:4])[0]
+
+
+def is_sinkhole(ip):
+    """The "unspecified" addresses DNS filters answer with for blocked names: nothing to reach.
+    (Loopback answers like ::1 fail fast on their own and can be real local services.)"""
+    return ip in ("0.0.0.0", "::") or ip.startswith("0.")
 
 
 def dial(ip, port, mark=1, timeout=15):
@@ -127,6 +134,7 @@ class Proxy:
 
     def __init__(self, cfg, state_dir):
         self.cfg = cfg
+        self._busy, self._busy_lock = 0, threading.Lock()   # app connections racing right now
         self.policy = Policy(cfg, os.path.join(state_dir, "verdicts.json"))
         self.leaves = LeafIssuer(os.path.join(state_dir, "ca", "ca.crt"),
                                  os.path.join(state_dir, "ca", "ca.key"),
@@ -159,6 +167,9 @@ class Proxy:
         Does not close `c`: the caller owns it."""
         host = hint or ip
         try:
+            if is_sinkhole(ip):
+                # A name your DNS filter blocks (0.0.0.0, ::1): close at once, nothing to reach.
+                return
             c.settimeout(30)
             hello = sniparse.read_client_hello(c)
             name = (sniparse.parse_sni(hello) if hello[:1] == b"\x16" else None) or hint
@@ -168,30 +179,75 @@ class Proxy:
                 # (On networks without working IPv6 the v6 dial would hang.)
                 try:
                     v4 = socket.gethostbyname(name)
-                    log(f"{name}: v6 {ip} -> v4 {v4}")
                     ip = v4
                 except OSError as e:
                     log(f"{name}: v4 lookup failed: {e}")
-            d = self.policy.decide(host, ip, port)
-            if (d.mode == "passthrough" and name and d.reason.startswith("no rule")
-                    and self.cfg.get("verify_unknown", True)):
-                # Not in the list: verify the direct connection once; blocked or intercepted
-                # sites join the chain automatically.
-                status = self.policy.check_direct(name, ip, port)
-                if status != "ok":
-                    self.policy.forget(name, port)
-                    d = self.policy.decide_unlisted_blocked(name, ip, port)
-                    d_note = f" (direct: {status})"
-                else:
-                    d_note = ""
-            else:
-                d_note = ""
             # The 30 s limit is only for reading the ClientHello. A spliced connection may sit
             # idle for minutes (keep-alive, websockets) and must keep working afterwards.
             c.settimeout(None)
-            self.dispatch(c, d, ip, port, hello, host, name, d_note)
+            rule = match_rule(self.cfg, host) if name else None
+            if hello[:1] != b"\x16" or not name:
+                self.dispatch(c, Decision("passthrough", reason="not TLS or no name"), ip, port,
+                              hello, host, name)
+            elif rule and rule["mode"] != "auto":
+                self.dispatch(c, self.policy.decide(host, ip, port), ip, port, hello, host, name)
+            else:
+                self.raced(c, ip, port, hello, name)
         except Exception as e:  # keep the proxy alive; one bad flow is not fatal
             log(f"conn error ({host}): {type(e).__name__}: {e}")
+
+    def raced(self, c, ip, port, hello, name):
+        """Connect with the method known for this site on this network, or race them all."""
+        known = self.policy.known(name, port)
+        if known:
+            # Re-check the certificate alongside the app's connection once a day, in case the
+            # network started intercepting this method.
+            stale = time.time() - (known.get("at") or 0) > 86400
+            plan = [(known["via"], 0.0, stale)] + [(st, 0.35 + d, True) for st, d in DEFAULT_PLAN
+                                                    if st != known["via"]]
+        else:
+            hint = self.policy.sibling_hint(name, port, ip)
+            if hint:
+                # A sibling site's method: try it first (still certificate-checked), the rest
+                # only if it has not answered within 0.35 s. 2 connections instead of ~12.
+                plan = [(hint, 0.0, True)] + [(st, 0.35 + d, True) for st, d in DEFAULT_PLAN
+                                               if st != hint]
+            else:
+                plan = DEFAULT_PLAN
+        with self._busy_lock:
+            self._busy += 1
+        try:
+            r = race(ip, port, name, hello, plan=plan, timeout=4.0, log=log)
+        finally:
+            with self._busy_lock:
+                self._busy -= 1
+        if r is None:
+            if known:
+                self.policy.unlearn(name, port)
+            d = self.policy.fallback(name, ip, port)
+            self.dispatch(c, d, ip, port, hello, name, name, " (race found nothing)")
+            return
+        if known and r.strategy == known["via"]:
+            how = "known"
+            if stale:
+                self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
+        else:
+            how = "raced"
+            if known:
+                self.policy.failed(name, port)
+            self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
+        mode = "passthrough" if r.strategy == "plain" else "split"
+        log(f"{name}:{port} -> {mode} ({how} {r.strategy}, {r.elapsed:.2f}s)"
+            + (f" [intercepted: {', '.join(r.verify_failed)}]" if r.verify_failed else ""))
+        up = r.sock
+        try:
+            c.sendall(r.first)
+            t = threading.Thread(target=pipe, args=(up, c), daemon=True)
+            t.start()
+            pipe(c, up)
+            t.join()
+        finally:
+            up.close()
 
     def plain_splice(self, c, ip, port):
         up = dial(ip, port)
@@ -415,6 +471,62 @@ class Proxy:
             else:
                 log(f"{host}: no request after decoy handshake (possible pinning); no tunnel configured")
 
+    def prewarm(self):
+        """In the background, learn the method for sites this machine will likely need: the
+        `prewarm` list from the config and sites learned on other networks. The app's first
+        requests then find a known method instead of waiting for a race."""
+        hosts = []
+        for h in list(self.cfg.get("prewarm") or []) + self.policy.known_hosts_elsewhere():
+            if h not in hosts and not self.policy.known(h, 443):
+                hosts.append(h)
+        hosts = hosts[:self.cfg.get("prewarm_limit", 60)]
+        if not hosts:
+            return
+        t0 = time.monotonic()
+        lock = threading.Lock()
+        stats = {"learned": 0}
+
+        def worker():
+            while True:
+                with lock:
+                    if not hosts:
+                        return
+                    h = hosts.pop(0)
+                try:
+                    ip = socket.gethostbyname(h)
+                except OSError:
+                    continue
+                if is_sinkhole(ip):
+                    continue
+                # Yield to the app: never pre-warm while one of its connections is racing
+                # (many parallel test connections make the network reset more splits).
+                waited = 0.0
+                while self._busy and waited < 30:
+                    time.sleep(0.05)
+                    waited += 0.05
+                try:
+                    r = race(ip, 443, h, None, timeout=4.0)
+                except Exception as e:  # noqa: BLE001 - pre-warming must never take the proxy down
+                    log(f"pre-warm {h}: {type(e).__name__}: {e}")
+                    continue
+                if r:
+                    self.policy.learn(h, 443, r.strategy, ip, round(r.elapsed, 2))
+                    with lock:
+                        stats["learned"] += 1
+
+        n = len(hosts)
+        workers = [threading.Thread(target=worker, daemon=True)
+                   for _ in range(self.cfg.get("prewarm_workers", 2))]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        log(f"pre-warmed {stats['learned']}/{n} sites in {time.monotonic() - t0:.1f}s")
+
+    def start_prewarm(self):
+        if self.cfg.get("prewarm_enabled", True):
+            threading.Thread(target=self.prewarm, daemon=True).start()
+
     def _untrusted(self, host, port):
         switched = self.policy.mark_untrusted(host, port)
         log(f"{host}:{port} untrusted-cert (the app rejected the bypass certificate"
@@ -446,6 +558,7 @@ class Proxy:
             log(f"could not listen on port {port}; exiting")
             sys.exit(2)
         log(f"listening on port {port} ({len(servers)} sockets)")
+        self.start_prewarm()
         loop(servers[-1])
 
 

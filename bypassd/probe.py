@@ -140,6 +140,60 @@ def send_split(sock, hello, host, strategy):
             time.sleep(gap_for(strategy))
 
 
+_VERIFY_CTX = None
+_VERIFY_LOCK = threading.Lock()
+
+
+def verify_context():
+    """One shared verifying TLS context. Building one loads the whole system CA store (tens of
+    ms of CPU); a race runs many checks at once, so making one per check stalled all of them."""
+    global _VERIFY_CTX
+    with _VERIFY_LOCK:
+        if _VERIFY_CTX is None:
+            _VERIFY_CTX = ssl.create_default_context()
+        return _VERIFY_CTX
+
+
+def verified_tls(ip, host, strategy="plain", timeout=6, port=443):
+    """Does a TLS handshake to `host` at `ip`, ClientHello sent per `strategy`, complete with a
+    certificate the public roots accept? True / "intercepted" / False (reset, EOF, timeout).
+    One round trip shorter than verified_http: used by the race, where speed matters."""
+    try:
+        raw = split_socket(ip, port, strategy, timeout)
+    except OSError:
+        return False
+    try:
+        ctx = verify_context()
+        inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        obj = ctx.wrap_bio(inc, out, server_side=False, server_hostname=host)
+        try:
+            obj.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        send_split(raw, out.read(), host, strategy)
+        while True:
+            try:
+                obj.do_handshake()
+                return True
+            except ssl.SSLWantReadError:
+                data = raw.recv(65536)
+                if not data:
+                    return False
+                inc.write(data)
+                pending = out.read()
+                if pending:
+                    raw.sendall(pending)
+    except ssl.SSLCertVerificationError:
+        return "intercepted"
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
 def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=False):
     """Does a verified TLS session to `host` at `ip` complete, with the ClientHello sent per
     `strategy`, and does GET `path` answer? The certificate MUST verify for `host`: a network
@@ -154,7 +208,7 @@ def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=Fa
     except OSError:
         return False
     try:
-        ctx = ssl.create_default_context()
+        ctx = verify_context()
         inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
         obj = ctx.wrap_bio(inc, out, server_side=False, server_hostname=host)
         try:
@@ -318,8 +372,7 @@ def direct_status(ip, port, host, timeout=6, mark=1):
     raw.settimeout(timeout)
     try:
         raw.connect((ip, port))
-        ctx = ssl.create_default_context()
-        s = ctx.wrap_socket(raw, server_hostname=host)
+        s = verify_context().wrap_socket(raw, server_hostname=host)
         s.close()
         return "ok"
     except ssl.SSLCertVerificationError:

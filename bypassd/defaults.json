@@ -29,5 +29,31 @@
       "mode": "auto"
     }
   ],
-  "system_trust": true
+  "system_trust": true,
+  "prewarm": [
+    "apis.roblox.com",
+    "gamejoin.roblox.com",
+    "games.roblox.com",
+    "assetdelivery.roblox.com",
+    "clientsettingscdn.roblox.com",
+    "ecsv2.roblox.com",
+    "thumbnails.roblox.com",
+    "users.roblox.com",
+    "auth.roblox.com",
+    "friends.roblox.com",
+    "presence.roblox.com",
+    "tr.rbxcdn.com",
+    "fts.rbxcdn.com",
+    "setup.rbxcdn.com",
+    "realtime-signalr.roblox.com",
+    "ephemeralcounters.api.roblox.com",
+    "store.steampowered.com",
+    "api.steampowered.com",
+    "steamcommunity.com",
+    "login.steampowered.com",
+    "client-update.steamstatic.com",
+    "cdn.steamstatic.com",
+    "shared.steamstatic.com",
+    "krunker.io"
+  ]
 }

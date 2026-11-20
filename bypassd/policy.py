@@ -13,7 +13,7 @@ import sys
 import threading
 from dataclasses import dataclass
 
-from . import hostdial
+from . import hostdial, netid
 from .probe import SPLIT_STRATEGIES, Cache, direct_status, http_ok, http_ok_socks, v4_addresses, verified_http
 
 _LOCKS = {}
@@ -83,6 +83,7 @@ class Policy:
         self.direct_probe = direct_probe
         self.socks_probe = socks_probe
         self.split_probe = split_probe   # (ip, host, path, strategy) -> bool, verified TLS + HTTP
+        self._fails = {}
 
     # ------------------------------------------------------------------ decisions
 
@@ -199,6 +200,89 @@ class Policy:
         self.cache.put(f"{host}:{port}", {"mode": "split", "ip": ip, "decoy": None,
                                           "reason": f"blocked directly; split ({strategy}) works",
                                           "via": strategy, "dial": _dial_tag()}, ttl=3600)
+
+    # ------------------------------------------------------------------ raced verdicts (per network)
+
+    KNOWN_TTL = 7 * 86400
+
+    def _nk(self, host, port):
+        return f"{netid.current()}|{host}:{port}"
+
+    def known(self, host, port=443):
+        """The method that worked for this site on this network, or None.
+        {"mode": "passthrough"|"split", "via": strategy, "ip": ..., "at": epoch seconds}"""
+        hit = self.cache.get(self._nk(host, port))
+        return hit if hit and hit.get("mode") in ("passthrough", "split") else None
+
+    def sibling_hint(self, host, port=443, ip=None):
+        """A method that worked on this network for a site in the same domain (or on the same
+        IP): a good first guess for a new site, so its race can start with one method instead
+        of all of them. Most common method wins."""
+        here = netid.current() + "|"
+        labels = host.split(".")
+        family = ".".join(labels[-2:]) if len(labels) >= 2 else host
+        counts = {}
+        for key, entry in list(self.cache.data.items()):
+            if not key.startswith(here) or not key.endswith(f":{port}"):
+                continue
+            other = key[len(here):].rsplit(":", 1)[0]
+            v = entry.get("v") or {}
+            if v.get("mode") not in ("passthrough", "split"):
+                continue
+            if other.endswith("." + family) or other == family or (ip and v.get("ip") == ip):
+                counts[v["via"]] = counts.get(v["via"], 0) + 1
+        return max(counts, key=counts.get) if counts else None
+
+    def learn(self, host, port, strategy, ip, elapsed=None):
+        mode = "passthrough" if strategy == "plain" else "split"
+        import time as _t
+        self.cache.put(self._nk(host, port), {"mode": mode, "via": strategy, "ip": ip,
+                                              "at": _t.time(), "raced": elapsed},
+                       ttl=self.cfg.get("known_ttl", self.KNOWN_TTL))
+        self._fails.pop((host, port), None)
+
+    def unlearn(self, host, port=443):
+        self.cache.delete(self._nk(host, port))
+
+    def failed(self, host, port=443):
+        """The known method failed for one connection. After two in a row, forget it so the
+        next connection races again (one random reset is normal on some networks)."""
+        n = self._fails.get((host, port), 0) + 1
+        self._fails[(host, port)] = n
+        if n >= 2:
+            self.unlearn(host, port)
+            self._fails.pop((host, port), None)
+            return True
+        return False
+
+    def known_hosts_elsewhere(self, limit=80):
+        """Sites learned on other networks (or long ago) but not on this one: worth pre-warming."""
+        here = netid.current() + "|"
+        mine, other = set(), []
+        for key in list(self.cache.data):
+            if "|" not in key:
+                continue
+            net, hostport = key.split("|", 1)
+            if net + "|" == here:
+                mine.add(hostport)
+            elif hostport.endswith(":443"):
+                other.append(hostport)
+        out = []
+        for hp in other:
+            if hp not in mine and hp not in out:
+                out.append(hp)
+        return [hp.rsplit(":", 1)[0] for hp in out[:limit]]
+
+    def fallback(self, host, ip, port=443):
+        """No direct or split method worked: try the local relay (decoy) and tunnel tiers."""
+        for cand in self.addresses(host, ip):
+            for name in self.cfg["decoy_names"]:
+                if self.probe(cand, port, name, host, self.cfg["probe_path"]):
+                    return Decision("decoy", cand, name, "blocked; decoy accepted")
+        for name, socks in tiers(self.cfg):
+            if self.socks_probe(socks, host, self.cfg["probe_path"]):
+                return Decision("tunnel", via=name, reason=f"blocked; {name} works")
+        return Decision("unreachable", reason="no direct, split, relay or tunnel method reached it")
 
     def forget(self, host, port=443):
         """Drop a cached verdict so the next connection re-probes."""

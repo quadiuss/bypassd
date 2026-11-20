@@ -11,7 +11,7 @@ import struct
 import sys
 import threading
 
-from .proxy import Proxy, dial, log, pipe
+from .proxy import Proxy, dial, is_sinkhole, log, pipe
 
 TLS_PORTS = {443}
 
@@ -143,6 +143,9 @@ class FrontProxy(Proxy):
             log(f"{host}:{port} {e}")
             c.sendall(fail)
             return
+        if is_sinkhole(ip):
+            c.sendall(fail)            # blocked by a DNS filter: refuse at once
+            return
         hint = None
         try:
             ipaddress.ip_address(host)
@@ -187,6 +190,7 @@ class FrontProxy(Proxy):
         log(f"proxy on {host}:{self.listen_port} (SOCKS5 and HTTP)")
         if ready:
             ready(self.listen_port)
+        self.start_prewarm()
         self._srv = srv
         while True:
             try:

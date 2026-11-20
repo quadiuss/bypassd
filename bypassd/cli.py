@@ -190,6 +190,10 @@ trap 'exit 143' TERM HUP
 nft add table inet bypassd 2>/dev/null
 nft add chain inet bypassd out '{{ type nat hook output priority -100; }}' 2>/dev/null
 nft add rule inet bypassd out meta mark 1 accept 2>/dev/null
+# Names a DNS filter blocks resolve to 0.0.0.0 / ::1: leave those alone so the app gets an
+# instant "connection refused" instead of a proxy connection that can only fail.
+nft add rule inet bypassd out ip daddr '{{ 0.0.0.0/8, 127.0.0.0/8 }}' accept 2>/dev/null
+nft add rule inet bypassd out ip6 daddr '{{ ::, ::1 }}' accept 2>/dev/null
 nft add rule inet bypassd out tcp dport 443 redirect to :{port} 2>/dev/null
 # Fail closed: without the redirect the program's traffic would go out unproxied.
 if ! nft list chain inet bypassd out 2>/dev/null | grep -q "redirect to :{port}"; then
@@ -476,12 +480,17 @@ def launch(cmd, cfg, cfg_path, *, pre=(), ready=None, verbose=True, log_path=Non
     fd_ns, nsfile = tempfile.mkstemp(prefix="bypassd-ns-", dir=sd)
     os.close(fd_ns)
     # Host-side dialer for split connections (see hostdial.py): private dir, removed at exit.
-    dial_dir = tempfile.mkdtemp(prefix="bypassd-dial-", dir=sd)
+    # Unix socket paths are limited to 108 bytes: use the short per-user runtime folder, not the
+    # state folder (whose path can be long), or the host-side dialer would silently not start.
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    dial_dir = tempfile.mkdtemp(prefix="bypassd-", dir=rt if rt and os.path.isdir(rt) else None)
     dial_sock = os.path.join(dial_dir, "s")
     try:
         dial_srv = hostdial.serve(dial_sock)
-    except OSError:
+    except OSError as e:
         dial_srv, dial_sock = None, ""
+        print(f"bypass: note: the host-side dialer did not start ({e}); splits will be slower.",
+              file=sys.stderr)
     script = RUN_SH.format(userns_hint=shlex.quote(userns_hint()), port=port, root=shlex.quote(ROOT), hostdial=shlex.quote(dial_sock), python=shlex.quote(sys.executable), config=shlex.quote(cfg_path),
                            proxy_log_file=shlex.quote(log_path or "/dev/null"),
                            state=shlex.quote(sd), system_trust=st, udp_block=udp,
@@ -706,7 +715,16 @@ def browser_preflight(cmd, cfg):
                   "without certificate warnings.", file=sys.stderr)
 
 
-def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None, system=False):
+def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None, system=False,
+                 host_net=False):
+    if host_net and not IS_WINDOWS:
+        # Test/compatibility mode: the program stays on the normal network (no namespace, no
+        # pasta); its HTTPS reaches the proxy through proxy environment variables.
+        use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
+        print("bypass: --host-net: only programs that honour HTTPS_PROXY are covered; "
+              "everything else, including game traffic, uses the normal network.", file=sys.stderr)
+        return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
+                             verbose=verbose, label=label, sd=state_dir(), host_net=True)
     if IS_WINDOWS:
         use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
         return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
@@ -809,6 +827,8 @@ Other:
   bypass help                        this text
 
 Options (put them before the command):  -v/--verbose  show the proxy log live
+                                        --host-net  no private network: the program's HTTPS
+                                          goes to bypass via HTTPS_PROXY (test/compat mode)
                                         --tor / --no-tor   override an app's Tor setting
 Files: config {cfg}
        state  {state}
@@ -1221,7 +1241,7 @@ def build_parser():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # leading options shared by the friendly launcher
-    verbose, tor, config, system = False, None, None, False
+    verbose, tor, config, system, host_net = False, None, None, False, False
     while argv and argv[0].startswith("-") and argv[0] != "--":
         a = argv.pop(0)
         if a in ("-v", "--verbose"):
@@ -1232,6 +1252,8 @@ def main(argv=None):
             tor = False
         elif a == "--system":
             system = True
+        elif a == "--host-net":
+            host_net = True
         elif a == "--config" and argv:
             config = argv.pop(0)
         elif a.startswith("--config="):
@@ -1278,14 +1300,14 @@ def main(argv=None):
         cmd = argv[1:]
         if not cmd:
             sys.exit("usage: bypass -- COMMAND [ARGS...]")
-        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system)
+        return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net)
     apps = raw_config(cfg_path).get("apps") or {}
     if head.lower() in apps:
         app = apps[head.lower()]
         return friendly_run(list(app["cmd"]) + argv[1:], cfg_path, app=app, tor=tor,
-                            verbose=verbose, label=head.lower(), system=system)
+                            verbose=verbose, label=head.lower(), system=system, host_net=host_net)
     if shutil.which(head) or os.path.isfile(head) or (IS_WINDOWS and winlaunch.locate(head)):
-        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system)
+        return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net)
     sys.exit(f"bypass: '{head}' is not a bypass command, a saved app, or a program on your PATH.\n"
              "        See: bypass help")
 

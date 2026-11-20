@@ -1,0 +1,141 @@
+"""Race connection methods instead of probing them one after another.
+
+The first connection to a blocked site used to run a verified test for direct, then each split
+strategy in turn (0.3-1.3 s each), and only then make the app's own connection: 2-5 s in all.
+Many apps give up sooner (Roblox allows 1.5 s for connect + TLS handshake).
+
+Here every candidate method starts in parallel, staggered a little, and for each one two
+connections run side by side:
+
+  app leg      the app's own ClientHello, sent with that method. Its first answer bytes are
+               held, not forwarded yet.
+  verify leg   bypass's own TLS handshake with the same method, checked against the public
+               roots. A network that intercepts (answers with its own certificate) fails here.
+
+A method wins when its app leg got a TLS answer AND its verify leg passed. The winner's held
+bytes go to the app and the connection is spliced; every other connection is closed. Total time
+is about the slower of the two legs (3 round trips), not the sum over all methods.
+
+With `verify=False` (a method already verified for this site and network) only app legs run.
+"""
+import socket
+import threading
+import time
+
+from .probe import send_split, split_socket, verified_tls
+
+# (strategy, start delay in seconds). Direct and the usual winner first; slower ones later.
+DEFAULT_PLAN = (("plain", 0.0), ("head8", 0.0), ("tls1", 0.15), ("tcp1", 0.15),
+                ("bytewise", 0.4), ("bytewise_slow", 0.9))
+
+
+class RaceResult:
+    def __init__(self, strategy, sock, first, elapsed, verify_failed):
+        self.strategy, self.sock, self.first, self.elapsed = strategy, sock, first, elapsed
+        self.verify_failed = verify_failed   # strategies whose certificate check failed
+
+
+def _looks_like_tls_answer(data):
+    # A TLS record: handshake (22) or alert (21), version 3.x. Anything else (an HTTP block page,
+    # garbage) is not the real server's answer.
+    return len(data) >= 5 and data[0] in (21, 22) and data[1] == 3
+
+
+def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log=None):
+    """Returns a RaceResult for the first method that works, or None if none did in time.
+    plan: (strategy, delay[, verify]) entries. hello=None runs verify legs only (pre-warming)."""
+    t0 = time.monotonic()
+    lock = threading.Lock()
+    done = threading.Event()
+    state = {"winner": None}
+    app = {}          # strategy -> (sock, first bytes) once its app leg has an answer
+    ok = set()        # strategies whose verify leg passed
+    bad = set()       # strategies whose verify leg failed (blocked or intercepted)
+    intercepted = set()
+    socks = []        # every app-leg socket, for cleanup
+    plan = [(p[0], p[1], p[2] if len(p) > 2 else verify) for p in plan]
+    needs_verify = {st for st, _, v in plan if v}
+    pending = {st for st, _, _ in plan}
+
+    def maybe_win(strategy):
+        # caller holds the lock
+        app_ok = hello is None or strategy in app          # hello None: verify-only race
+        if state["winner"] is None and app_ok and (strategy not in needs_verify or strategy in ok):
+            state["winner"] = strategy
+            done.set()
+
+    def finished(strategy):
+        # caller holds the lock: this strategy cannot win any more
+        pending.discard(strategy)
+        if not pending and state["winner"] is None:
+            done.set()
+
+    def app_leg(strategy, delay):
+        if hello is None or done.wait(delay):
+            return
+        try:
+            s = split_socket(ip, port, strategy, timeout)
+        except OSError:
+            with lock:
+                finished(strategy)
+            return
+        with lock:
+            if done.is_set():
+                s.close()
+                return
+            socks.append(s)
+        try:
+            s.settimeout(timeout)
+            send_split(s, hello, host, strategy)
+            first = s.recv(65536)
+        except OSError:
+            first = b""
+        with lock:
+            if first and _looks_like_tls_answer(first):
+                app[strategy] = (s, first)
+                maybe_win(strategy)
+            else:
+                finished(strategy)
+
+    def verify_leg(strategy, delay):
+        if strategy not in needs_verify or done.wait(delay):
+            return
+        r = verified_tls(ip, host, strategy, timeout=timeout, port=port)
+        with lock:
+            if r is True:
+                ok.add(strategy)
+                maybe_win(strategy)
+            else:
+                bad.add(strategy)
+                if r == "intercepted":
+                    intercepted.add(strategy)
+                finished(strategy)
+
+    threads = []
+    for strategy, delay, _v in plan:
+        for fn in (app_leg, verify_leg):
+            t = threading.Thread(target=fn, args=(strategy, delay), daemon=True)
+            t.start()
+            threads.append(t)
+    done.wait(timeout + 2)
+    with lock:
+        winner = state["winner"]
+        done.set()                                  # stop legs that have not started
+        keep = app[winner][0] if winner in app else None
+        for s in socks:
+            if s is not keep:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    elapsed = time.monotonic() - t0
+    if not winner:
+        if log:
+            log(f"{host}:{port} race: no method worked in {elapsed:.2f}s"
+                + (f" (intercepted: {', '.join(sorted(intercepted))})" if intercepted else ""))
+        return None
+    if hello is None:
+        return RaceResult(winner, None, b"", elapsed, sorted(intercepted))
+    sock, first = app[winner]
+    sock.settimeout(None)
+    return RaceResult(winner, sock, first, elapsed, sorted(intercepted))

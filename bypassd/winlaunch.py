@@ -507,7 +507,7 @@ def _log_to(path, verbose):
 
 
 def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, hold=False,
-        reg=None, sd=None):
+        reg=None, sd=None, host_net=False):
     """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
     keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
     from .frontproxy import FrontProxy
@@ -518,8 +518,9 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     logfh = _log_to(log_path, verbose)
     _write_last(sd, log_path)
 
-    sysproxy = SystemProxy(sd, reg)
-    if sysproxy.recover():
+    # The Windows proxy setting exists only on Windows (tests pass a fake registry).
+    sysproxy = SystemProxy(sd, reg) if (IS_WINDOWS or reg is not None) else None
+    if sysproxy and sysproxy.recover():
         print("bypass: restored the Windows proxy setting left by an earlier run.", file=sys.stderr)
 
     eff = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(cfg)}
@@ -536,6 +537,8 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                      " first\n        (for Steam: Steam menu > Exit); otherwise the new window only"
                      " reconnects to the running copy.")
         mode = capture_mode(cmd[0], force_system)
+        if host_net and mode == "system":
+            mode = "env"           # Linux --host-net: there is no Windows proxy setting
     else:
         mode = "system"
 
@@ -547,6 +550,11 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         env[k] = url
     env["ALL_PROXY"] = env["all_proxy"] = f"socks5h://127.0.0.1:{port}"
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    if host_net and len(cmd) > 2 and ntpath.basename(cmd[0]) == "flatpak" and "run" in cmd:
+        # Flatpak sandboxes get only the variables passed explicitly.
+        i = cmd.index("run") + 1
+        cmd = cmd[:i] + [f"--env={k}={env[k]}" for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy",
+                         "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")] + cmd[i:]
     if mode == "flag":
         # Last on the command line, so it wins over a --proxy-server the user passed or set up.
         cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]

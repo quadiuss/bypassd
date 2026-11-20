@@ -92,7 +92,7 @@ jobs:
           bypass curl.exe -s -o NUL -w "with bypass (curl): %{http_code}`n" https://example.com/
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt"); $log
-          if (-not ($log -match 'example.com:443 -> split \(blocked directly; split')) { Write-Output "bypass did not choose the split by itself"; exit 1 }
+          if (-not ($log -match 'example.com:443 -> split \(raced ')) { Write-Output "bypass did not choose the split by itself"; exit 1 }
           bypass chrome --headless=new --disable-gpu --no-first-run --dump-dom https://example.com/ | Select-String -SimpleMatch "Example Domain"
           if (-not $?) { Write-Output "Chrome did not load the page through the simulated filter"; exit 1 }
           $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")

@@ -111,11 +111,11 @@ Pick one:
 
 ```bash
 pipx install bypassd                 # from PyPI (once published)
-pipx install ./bypassd-0.4.0-py3-none-any.whl
+pipx install ./bypassd-0.5.0-py3-none-any.whl
 ```
 
 ```bash
-tar xf bypassd-0.4.0.tar.gz && cd bypassd-0.4.0 && ./install.sh
+tar xf bypassd-0.5.0.tar.gz && cd bypassd-0.5.0 && ./install.sh
 ```
 
 On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs it system-wide.
