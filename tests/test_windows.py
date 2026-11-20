@@ -300,8 +300,8 @@ def test_wait_handoff_survives_a_gap():
     assert t["i"] == 7            # stopped only after three quiet checks following the player
 
 
-def test_shutdown_steam_asks_and_waits():
-    calls, alive = [], {"n": 3}
+def test_shutdown_steam_asks_again_and_waits():
+    calls, alive = [], {"n": 25}
 
     def is_running(img):
         return img == "steam.exe" and alive["n"] > 0
@@ -309,11 +309,13 @@ def test_shutdown_steam_asks_and_waits():
     def sleep(_s):
         alive["n"] -= 1
 
-    ok = winlaunch.shutdown_steam(r"C:\Steam\steam.exe", is_running, sleep,
-                                  popen=lambda a, **k: calls.append(a))
-    assert ok and calls == [[r"C:\Steam\steam.exe", "-shutdown"]]
-    assert not winlaunch.shutdown_steam("steam.exe", lambda i: True, lambda s: None, timeout=5,
-                                        popen=lambda a, **k: None)
+    left = winlaunch.shutdown_steam(r"C:\Steam\steam.exe", is_running, sleep,
+                                    popen=lambda a, **k: calls.append(a), resend=10)
+    assert left == []
+    assert calls == [[r"C:\Steam\steam.exe", "-shutdown"]] * 3     # asked again while starting up
+    left = winlaunch.shutdown_steam("steam.exe", lambda i: i == "steamwebhelper.exe", lambda s: None,
+                                    timeout=5, popen=lambda a, **k: None)
+    assert left == ["steamwebhelper.exe"]
 
 
 def test_proxy_override_keeps_local_and_ncsi_direct(tmp_path):

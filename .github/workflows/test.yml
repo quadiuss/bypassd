@@ -131,12 +131,14 @@ jobs:
           $steam = "${env:ProgramFiles(x86)}\Steam\steam.exe"
           Start-Process $steam -ArgumentList '-silent'
           for ($i = 0; $i -lt 30 -and -not (Get-Process steam -ErrorAction SilentlyContinue); $i++) { Start-Sleep 2 }
-          Start-Sleep 20
+          Start-Sleep 45   # let Steam finish starting (and any self-update) before asking it to exit
           bypass steam -silent 2>&1 | Select-Object -First 5
           Write-Output "without --restart: exit $LASTEXITCODE (expected 1, with advice)"
           $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList '--restart','steam','-silent' -RedirectStandardError "$env:RUNNER_TEMP\restart.err"
-          Start-Sleep -Seconds 120
+          Start-Sleep -Seconds 150
           Get-Content "$env:RUNNER_TEMP\restart.err"
+          Get-Process steam*, steamwebhelper* -ErrorAction SilentlyContinue | Format-Table Name, Id, StartTime
+          Get-Content "${env:ProgramFiles(x86)}\Steam\logs\bootstrap_log.txt" -Tail 15 -ErrorAction SilentlyContinue
           $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
           Stop-Process -Name steamwebhelper, steam -Force -ErrorAction SilentlyContinue
           $p.WaitForExit(60000) | Out-Null

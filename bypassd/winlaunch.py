@@ -248,17 +248,23 @@ def wait_handoff(images, is_running=None, sleep=time.sleep, grace=3):
 STEAM_IMAGES = ("steam.exe", "steamwebhelper.exe")
 
 
-def shutdown_steam(exe, is_running=None, sleep=time.sleep, timeout=60, popen=subprocess.Popen):
+def shutdown_steam(exe, is_running=None, sleep=time.sleep, timeout=90, popen=subprocess.Popen,
+                   resend=20):
     """Ask the running Steam to exit (as Steam menu > Exit does) and wait for it. Never kills
-    Steam: a forced stop can corrupt a download in progress. True once Steam is gone."""
+    Steam: a forced stop can corrupt a download in progress. A Steam that is still starting or
+    updating may ignore the first request, so it is repeated every `resend` seconds.
+    Returns the images still running ([] once Steam is gone)."""
     is_running = is_running or running
-    popen([exe, "-shutdown"], creationflags=_NO_WINDOW)
-    for _ in range(int(timeout)):
-        if not any(is_running(i) for i in STEAM_IMAGES):
+    left = list(STEAM_IMAGES)
+    for i in range(int(timeout)):
+        if i % resend == 0:
+            popen([exe, "-shutdown"], creationflags=_NO_WINDOW)
+        left = [img for img in STEAM_IMAGES if is_running(img)]
+        if not left:
             sleep(2)                     # let Steam release its single-instance lock
-            return True
+            return []
         sleep(1)
-    return False
+    return left
 
 
 # ---------------------------------------------------------------------------- system proxy
@@ -610,9 +616,11 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             if exe == "steam.exe" and restart:
                 print("bypass: asking the open Steam to exit (as Steam menu > Exit does)...",
                       file=sys.stderr)
-                if not shutdown_steam(cmd[0]):
-                    sys.exit("bypass: Steam did not exit within a minute (a download or update may be"
-                             " finishing).\n        Try again when it is done, or use Steam menu > Exit.")
+                left = shutdown_steam(cmd[0])
+                if left:
+                    sys.exit(f"bypass: Steam did not exit within 90 s (still running: {', '.join(left)};"
+                             " a download or update\n        may be finishing). Try again when it is"
+                             " done, or use Steam menu > Exit.")
                 for _ in range(30):         # the bypass run that held Steam ends a moment later
                     if not (sysproxy and sysproxy.holder()):
                         break
