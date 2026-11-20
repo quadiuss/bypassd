@@ -635,3 +635,11 @@ def test_frontproxy_retries_only_safe_requests_on_closed_upstream(tmp_path):
     finally:
         px.stop()
         srv.close()
+
+
+def test_refused_run_leaves_no_run_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(winlaunch, "running", lambda image: True)       # Steam already open
+    with pytest.raises(SystemExit) as e:
+        winlaunch.run([r"C:\Steam\steam.exe"], {"rules": []}, sd=str(tmp_path), reg=FakeReg(USER_SETTING))
+    assert "bypass --restart steam" in str(e.value)
+    assert os.listdir(tmp_path / "runs") == []

@@ -293,3 +293,31 @@ Implemented:
   Windows run, not only `-v`: it costs one table read).
 - Phase 4a: `pkt.py` (tested against a known IPv4 vector and an independent TCP checksum),
   `windivert.py` (binding + `selftest`), CI job `windivert-check` (records only).
+
+### Phase 4a result (CI run 44823514937, windows-latest, 2026-11-20)
+
+- `WinDivert-2.2.2-A.zip` SHA-256 `63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15`;
+  `x64/WinDivert64.sys` `8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2`,
+  `x64/WinDivert.dll` `C1E060EE19444A259B2162F8AF0F3FE8C4428A1C6F694DCE20DE194AC8D7D9A2`.
+- **The driver loads**: `opened: true`; one real outbound SYN was sniffed and parsed in 0.01 s.
+  The TCP checksum of the captured packet was not filled in (`tcp_checksum_valid_flag: false`,
+  checksum offload), as expected: capture must recompute checksums before sending.
+- Signature: the `.sys` is valid, signed by 成都密思听科技有限公司 (a Chengdu company that
+  re-signed 2.2.2 as "-A"), not by the WinDivert author; the DLL is unsigned. Some students
+  and antivirus products may distrust that signer: the README must say so before Phase 4b.
+- Machine: VBS status 2 (running) but no security service running (Memory Integrity off).
+  Phase 4b CI tests can therefore run on GitHub; Memory Integrity "on" still needs a campus PC.
+- Defender: real-time protection is off on GitHub images, so the scan proves nothing about
+  quarantine. That must be checked on a student PC.
+
+### Phase 1 on CI (run 44824571881)
+
+- `bypass --restart steam` closed a running Steam with `-shutdown` and reopened it through
+  bypass (the first attempt, without resending, timed out while Steam was still starting:
+  the request is now repeated every 20 s, up to 90 s).
+- `bypass autostart steam` / `--off` and `bypass report` work; no user name in the report.
+- The only plain-HTTP requests seen were Windows certificate-revocation checks
+  (`*.c.lencr.org`), not Steam content: no sign yet that Phase 2 is needed.
+- The connection list shows what a real campus report will show: system services
+  (svchost, StartMenuExperienceHost, lsass) connect around the proxy. A student report is
+  still needed for games and anti-cheat services.

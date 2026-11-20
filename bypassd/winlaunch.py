@@ -604,39 +604,46 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     if tor:
         tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
 
-    if not hold:
-        cmd = resolve_cmd(cmd)
-        exe = ntpath.basename(cmd[0]).lower()
-        if exe in SINGLE_INSTANCE and running(ntpath.basename(cmd[0])):
-            held = sysproxy.holder() if sysproxy else None
-            if held and not restart:
-                sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open through bypass (run {held},"
-                         " for example the one started at sign-in).\n        Nothing to do; it is"
-                         " already bypassed.")
-            if exe == "steam.exe" and restart:
-                print("bypass: asking the open Steam to exit (as Steam menu > Exit does)...",
-                      file=sys.stderr)
-                left = shutdown_steam(cmd[0])
-                if left:
-                    sys.exit(f"bypass: Steam did not exit within 90 s (still running: {', '.join(left)};"
-                             " a download or update\n        may be finishing). Try again when it is"
-                             " done, or use Steam menu > Exit.")
-                for _ in range(30):         # the bypass run that held Steam ends a moment later
-                    if not (sysproxy and sysproxy.holder()):
-                        break
-                    time.sleep(1)
-            elif exe == "steam.exe":
-                sys.exit("bypass: Steam is already open outside bypass (it starts with Windows by default),"
-                         "\n        so a new window would only reconnect to it. Either:\n"
-                         "          bypass --restart steam      close it cleanly and reopen it through bypass\n"
-                         "          bypass autostart steam      make Steam start through bypass at sign-in")
-            else:
-                sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
-                         " first;\n        otherwise the new window only reconnects to the running copy.")
-        mode = capture_mode(cmd[0], force_system)
-        if host_net and mode == "system":
-            mode = "env"           # Linux --host-net: there is no Windows proxy setting
-    else:
+    try:
+        if not hold:
+            cmd = resolve_cmd(cmd)
+            exe = ntpath.basename(cmd[0]).lower()
+            if exe in SINGLE_INSTANCE and running(ntpath.basename(cmd[0])):
+                held = sysproxy.holder() if sysproxy else None
+                if held and not restart:
+                    sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open through bypass (run {held},"
+                             " for example the one started at sign-in).\n        Nothing to do; it is"
+                             " already bypassed.")
+                if exe == "steam.exe" and restart:
+                    print("bypass: asking the open Steam to exit (as Steam menu > Exit does)...",
+                          file=sys.stderr)
+                    left = shutdown_steam(cmd[0])
+                    if left:
+                        sys.exit(f"bypass: Steam did not exit within 90 s (still running: {', '.join(left)};"
+                                 " a download or update\n        may be finishing). Try again when it is"
+                                 " done, or use Steam menu > Exit.")
+                    for _ in range(30):         # the bypass run that held Steam ends a moment later
+                        if not (sysproxy and sysproxy.holder()):
+                            break
+                        time.sleep(1)
+                elif exe == "steam.exe":
+                    sys.exit("bypass: Steam is already open outside bypass (it starts with Windows by default),"
+                             "\n        so a new window would only reconnect to it. Either:\n"
+                             "          bypass --restart steam      close it cleanly and reopen it through bypass\n"
+                             "          bypass autostart steam      make Steam start through bypass at sign-in")
+                else:
+                    sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
+                             " first;\n        otherwise the new window only reconnects to the running copy.")
+            mode = capture_mode(cmd[0], force_system)
+            if host_net and mode == "system":
+                mode = "env"           # Linux --host-net: there is no Windows proxy setting
+    except SystemExit:
+        # Refused before anything ran: leave no empty run behind (`bypass report` shows the last 3).
+        proxymod.set_log_stream(None)
+        logfh.close()
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    if hold:
         mode = "system"
 
     px = FrontProxy(eff, sd)
