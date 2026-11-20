@@ -261,3 +261,375 @@ def test_notes_warn_about_policy_and_existing_proxy(tmp_path):
 def test_store_roblox_note_names_the_package():
     note = winlaunch.store_roblox_note("ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr")
     assert "CheckNetIsolation LoopbackExempt -a -n=ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr" in note
+
+
+# ---------------------------------------------------------------------------- 0.6: Roblox, Steam
+
+def test_bloxstrap_gets_player_flag(monkeypatch, tmp_path):
+    blox = tmp_path / "Bloxstrap" / "Bloxstrap.exe"
+    blox.parent.mkdir()
+    blox.write_text("")
+    monkeypatch.setattr(winlaunch, "find_roblox", lambda: str(blox))
+    assert winlaunch.resolve_cmd(["@roblox"]) == [str(blox), "-player"]
+    uri = "roblox-player:1+launchmode:play+placeId:1"
+    assert winlaunch.resolve_cmd(["@roblox", uri]) == [str(blox), "-player", uri]
+    assert winlaunch.resolve_cmd([str(blox), "-player", uri]) == [str(blox), "-player", uri]
+
+
+def test_roblox_chain_is_watched():
+    for exe in ("bloxstrap.exe", "fishstrap.exe", "robloxplayerbeta.exe", "robloxplayerinstaller.exe"):
+        assert winlaunch.WATCH[exe] == ["RobloxPlayerInstaller.exe", "RobloxPlayerBeta.exe"]
+    assert winlaunch.capture_mode("RobloxPlayerInstaller.exe") == "system"
+
+
+def test_wait_handoff_survives_a_gap():
+    """Installer exits, nothing runs for a moment, then the player runs, then nothing."""
+    timeline = [{"RobloxPlayerInstaller.exe"}, set(), {"RobloxPlayerBeta.exe"},
+                {"RobloxPlayerBeta.exe"}, set(), set(), set(), set()]
+    t = {"i": 0}
+    sleeps = []
+
+    def is_running(img):
+        return img in timeline[min(t["i"], len(timeline) - 1)]
+
+    def sleep(s):
+        sleeps.append(s)
+        t["i"] += 1
+
+    winlaunch.wait_handoff(winlaunch.WATCH["bloxstrap.exe"], is_running, sleep, grace=3)
+    assert t["i"] == 7            # stopped only after three quiet checks following the player
+
+
+def test_shutdown_steam_asks_and_waits():
+    calls, alive = [], {"n": 3}
+
+    def is_running(img):
+        return img == "steam.exe" and alive["n"] > 0
+
+    def sleep(_s):
+        alive["n"] -= 1
+
+    ok = winlaunch.shutdown_steam(r"C:\Steam\steam.exe", is_running, sleep,
+                                  popen=lambda a, **k: calls.append(a))
+    assert ok and calls == [[r"C:\Steam\steam.exe", "-shutdown"]]
+    assert not winlaunch.shutdown_steam("steam.exe", lambda i: True, lambda s: None, timeout=5,
+                                        popen=lambda a, **k: None)
+
+
+def test_proxy_override_keeps_local_and_ncsi_direct(tmp_path):
+    reg = FakeReg(USER_SETTING)
+    SystemProxy(str(tmp_path), reg).enable(4321)
+    ov = reg.values["ProxyOverride"][0].split(";")
+    for item in ("<local>", "10.*", "192.168.*", "169.254.*", "172.16.*", "172.31.*",
+                 "login.iisc.ac.in", "www.msftconnecttest.com"):
+        assert item in ov
+    assert "172.32.*" not in ov
+
+
+class RunReg(FakeReg):
+    def __init__(self, run=None):
+        super().__init__(USER_SETTING)
+        self.run = dict(run or {})
+
+    def get_run(self, name):
+        return self.run.get(name)
+
+    def set_run(self, name, cmd):
+        if cmd is None:
+            self.run.pop(name, None)
+        else:
+            self.run[name] = cmd
+
+
+def test_autostart_sets_steam_entry_aside_and_restores_it(tmp_path):
+    orig = r'"C:\Program Files (x86)\Steam\steam.exe" -silent'
+    reg = RunReg({"Steam": orig})
+    ours = '"pythonw.exe" -m bypassd steam -silent'
+    sd = str(tmp_path)
+    winlaunch.autostart_on("steam", sd, reg, command=ours)
+    assert reg.run == {"bypass-steam": ours}             # Steam would otherwise start twice
+    assert winlaunch.autostart_status(sd, reg) == "on"
+    winlaunch.autostart_on("steam", sd, reg, command=ours)               # twice: original kept
+    reg.run["Steam"] = orig                                               # Steam wrote it back
+    assert winlaunch.autostart_status(sd, reg) == "twice"
+    assert winlaunch.autostart_reassert(sd, reg) is True
+    assert reg.run == {"bypass-steam": ours}
+    winlaunch.autostart_off(sd, reg)
+    assert reg.run == {"Steam": orig}
+    assert winlaunch.autostart_status(sd, reg) == "off"
+
+
+def test_autostart_off_keeps_a_newer_steam_entry(tmp_path):
+    reg = RunReg({"Steam": "old"})
+    winlaunch.autostart_on("steam", str(tmp_path), reg, command="x -m bypassd steam -silent")
+    reg.run["Steam"] = "new"            # user changed Steam's setting meanwhile
+    winlaunch.autostart_off(str(tmp_path), reg)
+    assert reg.run == {"Steam": "new"}
+
+
+def test_autostart_without_previous_entry_removes_ours(tmp_path):
+    reg = RunReg()
+    winlaunch.autostart_on("steam", str(tmp_path), reg, command="x -m bypassd steam -silent")
+    winlaunch.autostart_off(str(tmp_path), reg)
+    assert reg.run == {}
+
+
+# ---------------------------------------------------------------------------- 0.6: direct connections
+
+def _table4(rows):
+    import struct
+    out = struct.pack("<I", len(rows))
+    for st, la, lp, ra, rp, pid in rows:
+        out += struct.pack("<IIIIII", st, struct.unpack("<I", socket.inet_aton(la))[0],
+                           socket.htons(lp), struct.unpack("<I", socket.inet_aton(ra))[0],
+                           socket.htons(rp), pid)
+    return out
+
+
+def _table6(rows):
+    import struct
+    out = struct.pack("<I", len(rows))
+    for st, la, lp, ra, rp, pid in rows:
+        out += struct.pack("<16sII16sIIII", socket.inet_pton(socket.AF_INET6, la), 0, socket.htons(lp),
+                           socket.inet_pton(socket.AF_INET6, ra), 0, socket.htons(rp), st, pid)
+    return out
+
+
+def test_tcp_table_parsing_and_direct_filter(tmp_path):
+    from bypassd import wintcp
+    rows4 = [(5, "10.0.0.5", 50000, "23.1.2.3", 443, 100),      # direct to the web: listed
+             (5, "127.0.0.1", 50001, "127.0.0.1", 6000, 100),   # to our proxy: not listed
+             (5, "10.0.0.5", 50002, "23.1.2.3", 443, 7),        # bypass itself: not listed
+             (2, "0.0.0.0", 443, "0.0.0.0", 0, 100),            # listening: not listed
+             (5, "10.0.0.5", 50003, "23.1.2.3", 27020, 100)]    # other port: not listed
+    parsed = wintcp.parse_table(_table4(rows4), wintcp.AF_INET)
+    assert parsed == rows4
+    assert wintcp.direct_rows(parsed, own_pid=7) == [rows4[0]]
+    rows6 = [(3, "2001:db8::5", 50000, "2606:4700::1", 443, 200), (5, "::1", 1, "::1", 443, 200)]
+    parsed6 = wintcp.parse_table(_table6(rows6), wintcp.AF_INET6)
+    assert parsed6 == rows6
+    assert wintcp.direct_rows(parsed6, own_pid=7) == [rows6[0]]
+
+    tables = {wintcp.AF_INET: parsed, wintcp.AF_INET6: parsed6}
+    path = str(tmp_path / "connections.txt")
+    snap = wintcp.ConnSnapshot(path, reader=tables.get, namer=lambda pid: f"app{pid}.exe", own_pid=7)
+    assert len(snap.poll()) == 2
+    assert snap.poll() == []                                    # each connection written once
+    assert wintcp.summarize(path) == {"app100.exe": 1, "app200.exe": 1}
+
+
+# ---------------------------------------------------------------------------- 0.6: plain HTTP proxy
+
+def _http_origin(name):
+    """Keep-alive HTTP/1.1 server: /len, /chunked, /close (no length), HEAD."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    seen = []
+
+    def conn(c):
+        from bypassd.frontproxy import _Reader
+        rd = _Reader(c)
+        try:
+            while True:
+                head = rd.head()
+                line = head.split("\r\n")[0]
+                host = [h for h in head.split("\r\n") if h.lower().startswith("host:")]
+                seen.append((line, host[0] if host else None))
+                method, path, _ = line.split(" ")
+                body = f"{name}{path}".encode()
+                if path == "/chunked":
+                    c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                              + b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n")
+                elif path == "/close":
+                    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body)
+                    c.close()
+                    return
+                else:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+                              + (b"" if method == "HEAD" else body))
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            c.close()
+
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=conn, args=(c,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, seen
+
+
+def _read_response(rd, head_only=False):
+    from bypassd.frontproxy import _Headers, _copy_body
+    head = rd.head()
+    hdr = _Headers(head.split("\r\n")[1:])
+    if head_only:
+        return head, b""
+    sink = []
+
+    class S:
+        def sendall(self, d):
+            sink.append(d)
+    _copy_body(rd, S(), hdr, request=False)
+    return head, b"".join(sink)
+
+
+def test_frontproxy_plain_http_keepalive_two_hosts(tmp_path):
+    from bypassd.frontproxy import FrontProxy, _Reader
+    from bypassd.policy import DEFAULTS
+    a, seen_a = _http_origin("A")
+    b, seen_b = _http_origin("B")
+    px = FrontProxy({**DEFAULTS, "rules": []}, str(tmp_path))
+    port = px.start()
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        rd = _Reader(c)
+        pa, pb = a.getsockname()[1], b.getsockname()[1]
+
+        def get(p, path, method="GET"):
+            c.sendall(f"{method} http://127.0.0.1:{p}{path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n"
+                      f"Proxy-Connection: keep-alive\r\n\r\n".encode())
+            return _read_response(rd, head_only=(method == "HEAD"))
+
+        assert get(pa, "/one")[1] == b"A/one"
+        assert get(pb, "/two")[1] == b"B/two"             # second host on the same connection
+        assert get(pa, "/chunked")[1] == b"9\r\nA/chunked\r\n0\r\n\r\n"   # framing passed on as is
+        assert get(pa, "/x", "HEAD")[0].startswith("HTTP/1.1 200")
+        assert get(pb, "/three")[1] == b"B/three"
+        assert len({ln for ln, _ in seen_a}) == 3 and seen_a[0] == ("GET /one HTTP/1.1", "Host: 127.0.0.1:%d" % pa)
+        assert all(not ln.startswith("GET http") for ln, _ in seen_a + seen_b)   # origin form
+        c.close()
+    finally:
+        px.stop()
+        a.close()
+        b.close()
+
+
+def test_frontproxy_plain_http_close_delimited_and_sinkhole(tmp_path):
+    from bypassd.frontproxy import FrontProxy, _Reader
+    from bypassd.policy import DEFAULTS
+    a, _ = _http_origin("A")
+    px = FrontProxy({**DEFAULTS, "rules": []}, str(tmp_path))
+    port = px.start()
+    try:
+        pa = a.getsockname()[1]
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.sendall(f"GET http://127.0.0.1:{pa}/close HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        data = b""
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            data += d
+        assert data.endswith(b"A/close")                 # body ends where the connection ends
+        c.close()
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.sendall(b"GET http://0.0.0.0/ HTTP/1.1\r\nHost: 0.0.0.0\r\n\r\n")
+        assert _Reader(c).head().startswith("HTTP/1.1 502")
+        c.close()
+    finally:
+        px.stop()
+        a.close()
+
+
+# ---------------------------------------------------------------------------- 0.6: bypass report
+
+def test_redaction():
+    from bypassd.report import redact
+    text = ("C:\\Users\\Asha\\AppData\\Local\\Roblox user=asha steamid 76561198012345678 [U:1:52079950] "
+            "Authorization: Bearer abc.def token=SECRET123&x=1 mail asha@iisc.ac.in "
+            "cookie: .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS "
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig "
+            '"userId":12345 store.steampowered.com:443 -> split (raced head8, 0.33s) '
+            'joinScriptUrl ticket={"UserId"%3a98765%2c"UserName"%3a"Kumaran"%2c"DisplayName"%3a"KK"} '
+            'avatar-fetch%2f%3fplaceId%3d1%26userId%3d55555 local address (10.217.45.67:38835) '
+            'server 162.254.195.69:27018')
+    out = redact(text, names=["C:\\Users\\Asha", "Asha", "10.217.45.67"])
+    for secret in ("Asha", "asha", "76561198012345678", "52079950", "SECRET123", "abc.def",
+                   "iisc.ac.in", "DO-NOT-SHARE", "eyJhbGci", "12345", "98765", "Kumaran", "55555",
+                   "10.217.45.67"):
+        assert secret not in out, secret
+    assert "store.steampowered.com:443 -> split (raced head8, 0.33s)" in out
+    assert "162.254.195.69:27018" in out                 # server addresses stay
+
+
+def test_report_zip(tmp_path):
+    import json
+    import zipfile
+    from bypassd import report
+    sd = tmp_path / "state"
+    for i, name in enumerate(("20261101-100000-a", "20261102-100000-b", "20261103-100000-c",
+                              "20261104-100000-d")):
+        d = sd / "runs" / name
+        d.mkdir(parents=True)
+        (d / "proxy.log").write_text("10:00:00 [bypassd] store.steampowered.com:443 -> split (raced head8)\n"
+                                     "10:00:01 [bypassd] store.steampowered.com:443 -> split now uses tls1\n"
+                                     "token=abcdef\n")
+        os.utime(d, (1_000_000 + i, 1_000_000 + i))
+    last = sd / "runs" / "20261104-100000-d"
+    (last / "connections.txt").write_text("10:00:01  EasyAntiCheat.exe (42)  1.2.3.4:443  ESTABLISHED  v4\n")
+    (sd / "verdicts.json").write_text("{}")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"rules": [{"domains": ["steampowered.com"]}], "other": "x"}))
+    path, summary = report.build(str(sd), str(cfg), doctor=lambda: print("doctor ran"), names=[])
+    assert any("EasyAntiCheat.exe (1)" in ln for ln in summary)
+    assert summary[-2].startswith("run 20261104-100000-d: 1 split;")   # "now uses" is not a connection
+    names = zipfile.ZipFile(path).namelist()
+    assert "bypass-report/runs/20261104-100000-d/connections.txt" in names
+    assert not any("20261101" in n for n in names)               # only the last 3 runs
+    z = zipfile.ZipFile(path)
+    assert z.read("bypass-report/doctor.txt") == b"doctor ran\n"
+    assert b"abcdef" not in z.read("bypass-report/runs/20261104-100000-d/proxy.log")
+    assert "other" not in json.loads(z.read("bypass-report/config.json"))
+
+
+def test_frontproxy_retries_only_safe_requests_on_closed_upstream(tmp_path):
+    """The origin answers one request per connection, then closes without saying so."""
+    from bypassd.frontproxy import FrontProxy, _Reader
+    from bypassd.policy import DEFAULTS
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    hits = []
+
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            with c:
+                try:
+                    line = _Reader(c).head().split("\r\n")[0]
+                except (ConnectionError, OSError):
+                    continue
+                hits.append(line)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                import time as _t
+                _t.sleep(0.2)
+
+    threading.Thread(target=loop, daemon=True).start()
+    px = FrontProxy({**DEFAULTS, "rules": []}, str(tmp_path))
+    port = px.start()
+    po = srv.getsockname()[1]
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        rd = _Reader(c)
+        for _ in range(2):              # the second GET finds the kept upstream closed: retried
+            c.sendall(f"GET http://127.0.0.1:{po}/g HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            assert _read_response(rd)[1] == b"ok"
+            import time as _t
+            _t.sleep(0.4)
+        c.sendall(f"POST http://127.0.0.1:{po}/p HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n".encode())
+        with pytest.raises((ConnectionError, OSError)):
+            _read_response(rd)          # not sent twice: the client sees the failure instead
+        assert [h.split(" ")[0] for h in hits] == ["GET", "GET"]
+    finally:
+        px.stop()
+        srv.close()

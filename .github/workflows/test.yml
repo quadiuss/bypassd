@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pytest
-      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py
+      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py
       - name: Build the student bundles
         run: release/build-bundles.sh
       - uses: actions/upload-artifact@v4
@@ -28,7 +28,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pytest .
       - name: Unit tests (fake registry)
-        run: python -m pytest -q tests/test_windows.py
+        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py
       - name: bypass help / doctor
         run: |
           bypass help
@@ -120,8 +120,60 @@ jobs:
           Get-Content "$env:RUNNER_TEMP\steam-bypass.err"
           $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
           Write-Output "after Steam: ProxyEnable=$($k.ProxyEnable)"
+          $run = Split-Path $logfile
+          Write-Output "--- programs that went around the proxy (connections.txt)"
+          Get-Content "$run\connections.txt" -ErrorAction SilentlyContinue
           if (-not ($log -match '(steampowered|steamstatic|steamcontent|steamserver)\.[a-z]+:443 ->')) { Write-Output "Steam traffic did not reach the proxy"; exit 1 }
           if ($k.ProxyEnable -ne 0) { Write-Output "proxy setting not restored"; exit 1 }
+      - name: Steam already running - bypass --restart steam closes it cleanly and reopens it
+        shell: pwsh
+        run: |
+          $steam = "${env:ProgramFiles(x86)}\Steam\steam.exe"
+          Start-Process $steam -ArgumentList '-silent'
+          for ($i = 0; $i -lt 30 -and -not (Get-Process steam -ErrorAction SilentlyContinue); $i++) { Start-Sleep 2 }
+          Start-Sleep 20
+          bypass steam -silent 2>&1 | Select-Object -First 5
+          Write-Output "without --restart: exit $LASTEXITCODE (expected 1, with advice)"
+          $p = Start-Process -PassThru -NoNewWindow bypass -ArgumentList '--restart','steam','-silent' -RedirectStandardError "$env:RUNNER_TEMP\restart.err"
+          Start-Sleep -Seconds 120
+          Get-Content "$env:RUNNER_TEMP\restart.err"
+          $log = Get-Content (Get-Content "$env:LOCALAPPDATA\bypassd\last-run.txt")
+          Stop-Process -Name steamwebhelper, steam -Force -ErrorAction SilentlyContinue
+          $p.WaitForExit(60000) | Out-Null
+          if (-not ((Get-Content "$env:RUNNER_TEMP\restart.err") -match 'asking the open Steam to exit')) { exit 1 }
+          if (-not ($log -match '(steampowered|steamstatic|steamcontent|steamserver)\.[a-z]+:443 ->')) { Write-Output "restarted Steam did not use the proxy"; exit 1 }
+          exit 0   # the deliberate refusal above left $LASTEXITCODE at 1
+      - name: bypass autostart steam / --off
+        shell: pwsh
+        run: |
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $before = (Get-ItemProperty $run -ErrorAction SilentlyContinue).Steam
+          bypass autostart steam
+          $during = Get-ItemProperty $run
+          Write-Output "before: $before`nduring: bypass-steam=$($during.'bypass-steam') Steam=$($during.Steam)"
+          if (-not ($during.'bypass-steam' -match 'bypassd steam -silent')) { exit 1 }
+          if ($during.Steam) { Write-Output "Steam's own entry was not set aside"; exit 1 }
+          bypass doctor | Select-String 'Autostart'
+          bypass autostart --off
+          $after = (Get-ItemProperty $run -ErrorAction SilentlyContinue).Steam
+          Write-Output "after: $after"
+          if ($after -ne $before) { exit 1 }
+      - name: bypass report
+        shell: pwsh
+        run: |
+          bypass report
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $zip = Get-ChildItem "$env:LOCALAPPDATA\bypassd\reports\*.zip" | Sort-Object LastWriteTime | Select-Object -Last 1
+          Expand-Archive $zip.FullName -DestinationPath "$env:RUNNER_TEMP\report"
+          Get-ChildItem -Recurse "$env:RUNNER_TEMP\report" | Select-Object FullName, Length
+          Get-Content "$env:RUNNER_TEMP\report\bypass-report\system.json"
+          $leak = Get-ChildItem -Recurse -File "$env:RUNNER_TEMP\report" | Select-String -Pattern $env:USERNAME -SimpleMatch
+          if ($leak) { $leak | Select-Object -First 5; Write-Output "user name left in the report"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-report
+          path: ${{ runner.temp }}/report
       - name: Live - real Roblox installer and player through bypass
         shell: pwsh
         run: |
@@ -212,3 +264,37 @@ jobs:
           $p = [Environment]::GetEnvironmentVariable('Path', 'User')
           if ($p -match 'Programs\\bypass') { Write-Output "PATH entry still there"; exit 1 }
           Write-Output "uninstalled cleanly"
+
+  windivert-check:
+    # 0.6 Phase 4a: can WinDivert load on GitHub's Windows machines, and does Defender object?
+    # Records facts only; never fails the build.
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install .
+      - name: WinDivert 2.2.2-A feasibility
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\WinDivert.zip"
+          Invoke-WebRequest -UseBasicParsing https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip -OutFile $zip
+          Write-Output "zip sha256: $((Get-FileHash $zip -Algorithm SHA256).Hash)"
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\wd"
+          $dir = (Get-ChildItem -Recurse "$env:RUNNER_TEMP\wd" -Filter WinDivert64.sys | Where-Object FullName -match 'x64' | Select-Object -First 1).DirectoryName
+          Get-ChildItem $dir | ForEach-Object { "{0}  {1}  {2}" -f $_.Name, $_.Length, (Get-FileHash $_.FullName).Hash }
+          Get-AuthenticodeSignature "$dir\WinDivert64.sys", "$dir\WinDivert.dll" | Format-List Path, Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
+          Write-Output "--- Memory Integrity / Device Guard"
+          reg query "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled 2>&1
+          Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard -ErrorAction SilentlyContinue | Format-List SecurityServicesRunning, VirtualizationBasedSecurityStatus
+          Write-Output "--- open the driver, sniff one SYN"
+          python -m bypassd.windivert selftest $dir
+          Write-Output "selftest exit: $LASTEXITCODE"
+          sc.exe query WinDivert
+          Write-Output "--- Defender (GitHub images may switch real-time protection off: then this proves nothing)"
+          Get-MpComputerStatus | Format-List AMRunningMode, RealTimeProtectionEnabled, AntivirusSignatureVersion
+          Start-MpScan -ScanType CustomScan -ScanPath $dir -ErrorAction SilentlyContinue
+          Get-MpThreatDetection | Format-List
+          Test-Path "$dir\WinDivert64.sys"
+          sc.exe stop WinDivert

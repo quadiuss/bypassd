@@ -41,20 +41,6 @@ def _recv_exact(c, n):
     return buf
 
 
-def _read_head(c, limit=65536):
-    """HTTP request head (up to the blank line) and any bytes after it."""
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        d = c.recv(4096)
-        if not d:
-            raise ConnectionError("client closed")
-        buf += d
-        if len(buf) > limit:
-            raise ValueError("request head too large")
-    head, rest = buf.split(b"\r\n\r\n", 1)
-    return head.decode("latin1"), rest
-
-
 def _split_hostport(s, default):
     if s.startswith("["):                       # [v6]:port
         h, _, p = s[1:].partition("]")
@@ -112,27 +98,112 @@ class FrontProxy(Proxy):
                       fail=b"\x05\x04\x00\x01" + bytes(6))
 
     def _http(self, c):
-        head, rest = _read_head(c)
-        line, *headers = head.split("\r\n")
-        method, target, version = line.split(" ", 2)
-        if method.upper() == "CONNECT":
-            host, port = _split_hostport(target, 443)
-            self._connect(c, host, port,
-                          ok=b"HTTP/1.1 200 Connection established\r\n\r\n",
-                          fail=b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
-                          early=rest)
-            return
-        # Plain HTTP through the proxy: absolute URI -> origin form, forwarded unchanged.
+        rd = _Reader(c)
+        upstreams = {}
+        try:
+            while True:
+                try:
+                    c.settimeout(60)                        # idle between requests
+                    head = rd.head()
+                    c.settimeout(None)                      # a slow reader is not an error
+                except (ConnectionError, socket.timeout):
+                    return                                  # client done (keep-alive closed or idle)
+                line, *headers = head.split("\r\n")
+                method, target, version = line.split(" ", 2)
+                if method.upper() == "CONNECT":
+                    host, port = _split_hostport(target, 443)
+                    self._connect(c, host, port,
+                                  ok=b"HTTP/1.1 200 Connection established\r\n\r\n",
+                                  fail=b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+                                  early=rd.take())
+                    return
+                if not self._forward(c, rd, method, target, version, headers, upstreams):
+                    return
+        finally:
+            for up in upstreams.values():
+                try:
+                    up.close()
+                except OSError:
+                    pass
+
+    def _forward(self, c, rd, method, target, version, headers, upstreams):
+        """One plain-HTTP request and its response. False when the client connection must end."""
         if not target.lower().startswith("http://"):
-            c.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            return
+            c.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return False
         hostport, _, path = target[7:].partition("/")
         host, port = _split_hostport(hostport, 80)
-        kept = [h for h in headers if not h.lower().startswith(("proxy-connection:", "proxy-authorization:"))]
-        req = "\r\n".join([f"{method} /{path} {version}", *kept]) + "\r\n\r\n"
-        up = dial(resolve(host, port), port)
-        up.sendall(req.encode("latin1") + rest)
-        self._splice(c, up)
+        hdr = _Headers(headers)
+        try:
+            ip = resolve(host, port)
+        except OSError as e:
+            log(f"{host}:{port} {e}")
+            ip = None
+        if ip is None or is_sinkhole(ip):
+            c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return False
+        key = (host, port)
+
+        def connect():
+            try:
+                s = dial(ip, port)
+            except OSError as e:
+                log(f"{host}:{port} connect failed: {type(e).__name__}")
+                c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return None
+            upstreams[key] = s              # no read timeout: long polls and slow streams are fine
+            return s
+
+        reused = key in upstreams
+        up = upstreams.get(key) or connect()
+        if up is None:
+            return False
+        client_close = hdr.wants_close(version)
+        upgrade = "upgrade" in hdr.get("connection", "").lower() and hdr.get("upgrade")
+        kept = [h for h in headers if not h.lower().startswith(("proxy-connection:", "proxy-authorization:",
+                                                                  "host:"))]
+        req = "\r\n".join([f"{method} /{path} {version}", f"Host: {hostport}", *kept]) + "\r\n\r\n"
+        has_body = ("chunked" in hdr.get("transfer-encoding").lower()
+                    or hdr.get("content-length", "0") not in ("", "0"))
+        try:
+            up.sendall(req.encode("latin1"))
+            _copy_body(rd, up, hdr, request=True)
+            urd = _Reader(up)
+            rhead = urd.head()
+        except ConnectionError:            # closed or reset; a timeout is not retried
+            if not reused or has_body or method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                raise
+            # The server closed an idle kept-alive connection before answering: a safe request
+            # (no body, no side effects) is sent once more on a new connection.
+            upstreams.pop(key).close()
+            up = connect()
+            if up is None:
+                return False
+            up.sendall(req.encode("latin1"))
+            urd = _Reader(up)
+            rhead = urd.head()
+        while True:
+            c.sendall(rhead.encode("latin1") + b"\r\n\r\n")
+            status = int(rhead.split(" ", 2)[1])
+            if status == 101 and upgrade:               # WebSocket and friends: raw bytes from here
+                if urd.buf:
+                    c.sendall(urd.take())
+                if rd.buf:
+                    up.sendall(rd.take())
+                self._splice(c, up)
+                upstreams.pop(key, None)
+                return False
+            if 100 <= status < 200:
+                rhead = urd.head()
+                continue
+            break
+        log(f"{host}:{port} -> plain http {method} {status}")   # `bypass report`: is port 80 used?
+        rhdr = _Headers(rhead.split("\r\n")[1:])
+        no_body = method.upper() == "HEAD" or status in (204, 304)
+        complete = True if no_body else _copy_body(urd, c, rhdr, request=False)
+        if not complete or rhdr.wants_close(rhead.split(" ", 1)[0]) or urd.buf:
+            upstreams.pop(key).close()
+        return complete and not client_close
 
     # ------------------------------------------------------------------ routing
 
@@ -172,6 +243,7 @@ class FrontProxy(Proxy):
     @staticmethod
     def _splice(c, up):
         c.settimeout(None)
+        up.settimeout(None)
         t = threading.Thread(target=pipe, args=(up, c), daemon=True)
         t.start()
         pipe(c, up)
@@ -217,6 +289,102 @@ class FrontProxy(Proxy):
         srv = getattr(self, "_srv", None)
         if srv is not None:
             srv.close()
+
+
+class _Reader:
+    """Buffered reads from a socket: whole header blocks, exact lengths, lines."""
+
+    def __init__(self, sock):
+        self.s, self.buf = sock, b""
+
+    def _more(self):
+        d = self.s.recv(65536)
+        if not d:
+            raise ConnectionError("closed")
+        self.buf += d
+
+    def head(self, limit=65536):
+        while b"\r\n\r\n" not in self.buf:
+            if len(self.buf) > limit:
+                raise ValueError("header block too large")
+            self._more()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        return head.decode("latin1")
+
+    def line(self):
+        while b"\r\n" not in self.buf:
+            if len(self.buf) > 4096:
+                raise ValueError("line too long")
+            self._more()
+        ln, self.buf = self.buf.split(b"\r\n", 1)
+        return ln
+
+    def chunks(self, n):
+        """Yield exactly n bytes, as they arrive."""
+        while n > 0:
+            if not self.buf:
+                self._more()
+            part, self.buf = self.buf[:n], self.buf[n:]
+            n -= len(part)
+            yield part
+
+    def until_close(self):
+        if self.buf:
+            yield self.take()
+        while True:
+            d = self.s.recv(65536)
+            if not d:
+                return
+            yield d
+
+    def take(self):
+        out, self.buf = self.buf, b""
+        return out
+
+
+class _Headers:
+    def __init__(self, lines):
+        self.d = {}
+        for h in lines:
+            k, _, v = h.partition(":")
+            self.d.setdefault(k.strip().lower(), v.strip())
+
+    def get(self, k, default=""):
+        return self.d.get(k, default)
+
+    def wants_close(self, version):
+        conn = self.get("connection").lower()
+        if "close" in conn:
+            return True
+        return version.upper() == "HTTP/1.0" and "keep-alive" not in conn
+
+
+def _copy_body(src, dst, hdr, request):
+    """Copy one message body from reader src to socket dst. False when its end is the
+    connection's end (no length given), so the connection cannot be reused."""
+    if "chunked" in hdr.get("transfer-encoding").lower():
+        while True:
+            size_line = src.line()
+            dst.sendall(size_line + b"\r\n")
+            size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+            if size == 0:
+                while True:                              # trailers, then the blank line
+                    t = src.line()
+                    dst.sendall(t + b"\r\n")
+                    if not t:
+                        return True
+            for part in src.chunks(size + 2):
+                dst.sendall(part)
+    length = hdr.get("content-length")
+    if length.isdigit():
+        for part in src.chunks(int(length)):
+            dst.sendall(part)
+        return True
+    if request:
+        return True                                      # a request without a length has no body
+    for part in src.until_close():
+        dst.sendall(part)
+    return False
 
 
 class _Prefixed:

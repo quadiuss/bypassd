@@ -46,10 +46,12 @@ Software Foundation.
 
 ```powershell
 bypass roblox          # Roblox (through Bloxstrap if you have it)
-bypass steam           # exit Steam first (Steam menu > Exit)
+bypass steam           # Steam; if it is already open: bypass --restart steam
+bypass autostart steam # Steam starts through bypass when you sign in (undo: --off)
 bypass chrome          # or msedge, brave, helium, firefox; close the browser first
 bypass on              # every program that follows the Windows proxy setting, until Ctrl-C
 bypass off             # undo the proxy setting if a run was killed
+bypass report          # zip of logs and settings to share (personal data removed)
 ```
 
 The Start menu gets a **bypass** folder with the same shortcuts.
@@ -71,7 +73,9 @@ it by hand. If another tool (a VPN client, Clash) changes the setting while
 bypass runs, bypass leaves that tool's setting alone.
 
 Limits on Windows:
-- A program that ignores every proxy setting cannot be captured.
+- A program that ignores every proxy setting cannot be captured. During each run
+  bypass notes which programs connected to the web around it; `bypass report`
+  lists them (anti-cheat services and some games are expected there).
 - **Roblox from the Microsoft Store** cannot connect to a local proxy; install
   Roblox from roblox.com instead (`bypass doctor` detects this and shows the
   one-line admin alternative).
@@ -111,11 +115,11 @@ Pick one:
 
 ```bash
 pipx install bypassd                 # from PyPI (once published)
-pipx install ./bypassd-0.5.1-py3-none-any.whl
+pipx install ./bypassd-0.6.0-py3-none-any.whl
 ```
 
 ```bash
-tar xf bypassd-0.5.1.tar.gz && cd bypassd-0.5.1 && ./install.sh
+tar xf bypassd-0.6.0.tar.gz && cd bypassd-0.6.0 && ./install.sh
 ```
 
 On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs it system-wide.

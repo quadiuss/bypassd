@@ -836,7 +836,7 @@ def browser_preflight(cmd, cfg):
 
 
 def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None, system=False,
-                 host_net=False, debug_net=False):
+                 host_net=False, debug_net=False, restart=False):
     if host_net and not IS_WINDOWS:
         # Test/compatibility mode: the program stays on the normal network (no namespace, no
         # pasta); its HTTPS reaches the proxy through proxy environment variables.
@@ -853,8 +853,11 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
         return rc
     if IS_WINDOWS:
         use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
-        return winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
-                             verbose=verbose, label=label, force_system=system)
+        rc = winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
+                           verbose=verbose, label=label, force_system=system, restart=restart)
+        if rc not in (0, 130):
+            print("bypass: to share what happened: bypass report", file=sys.stderr)
+        return rc
     cfg = raw_config(cfg_path)
     if all_rule_domains(cfg):
         ensure_ca(cfg, state_dir(), quiet=True)
@@ -952,6 +955,8 @@ Browsers (Firefox and Chromium keep their own certificate store):
 
 Other:
   bypass doctor                      check that everything needed is installed
+  bypass report                      zip the recent logs and settings (personal data removed)
+                                     to share with whoever helps you
   bypass uninstall                   remove bypass (settings are kept)
   bypass help                        this text
 
@@ -971,7 +976,10 @@ bypass - run programs so that blocked sites work, without a VPN (Windows)
 
 Everyday:
   bypass roblox                      Roblox (through Bloxstrap if you have it)
-  bypass steam                       Steam (exit Steam first: Steam menu > Exit)
+  bypass steam                       Steam
+  bypass --restart steam             Steam is already open: close it cleanly, reopen it here
+  bypass autostart steam             Steam starts through bypass when you sign in
+                                     (undo: bypass autostart --off)
   bypass chrome / msedge / firefox   a browser (close it first)
   bypass <program.exe> [args...]     any program
   bypass on                          turn the bypass on for every program that follows the
@@ -988,8 +996,11 @@ Apps:
 
 Other:
   bypass doctor                      check the setup
+  bypass report                      zip the recent logs and settings (personal data removed)
+                                     to share with whoever helps you
   bypass uninstall                   remove bypass (settings are kept)
   Options before the program:  -v (log live)  --tor  --system (use the Windows proxy setting)
+                               --restart (close the program's open copy first; Steam)
 Files: config {cfg}
        state  {state}
 """
@@ -1300,6 +1311,29 @@ def cmd_doctor(args):
     return 0 if ok else 1
 
 
+def cmd_report(args):
+    from . import report
+    cfg_path = default_config(getattr(args, "config", None))
+    if IS_WINDOWS:
+        doctor = lambda: winlaunch.doctor(cfg_path)          # noqa: E731
+    else:
+        doctor = lambda: cmd_doctor(argparse.Namespace(config=getattr(args, "config", None)))  # noqa: E731
+    print("bypass: collecting logs and settings (this takes a few seconds)...", file=sys.stderr)
+    path, summary = report.build(state_dir(), cfg_path, doctor=doctor)
+    for ln in summary or ["no bypass runs recorded yet: run the program with bypass first"]:
+        print(ln)
+    print(f"\nReport: {path}\n"
+          "It holds bypass's logs, your proxy settings and the apps' own logs, with your user name,\n"
+          "SteamID, e-mail addresses and login tokens removed. bypass does not send it anywhere;\n"
+          "look through it, then share it with whoever helps you.")
+    return 0
+
+
+def cmd_windows_only(_args):
+    print("bypass: this command is only needed on Windows.", file=sys.stderr)
+    return 0
+
+
 def cmd_run(args):
     """Raw mode (tests, scripts): explicit config, proxy log on stderr, exit code passthrough."""
     cmd = list(args.cmd)
@@ -1317,10 +1351,11 @@ def cmd_run(args):
 
 SUBCOMMANDS = {"help", "init", "check", "probe", "hosts", "block", "unblock", "apps", "add-app",
                "remove-app", "desktop", "trust-browser", "untrust-browser", "nss-trust", "doctor",
-               "selftest", "run"}
+               "selftest", "run", "report", "autostart"}
 
 
 LINUX_ONLY = {"init", "desktop", "trust-browser", "untrust-browser", "nss-trust", "selftest", "run"}
+WINDOWS_ONLY = {"autostart"}
 
 
 def build_parser():
@@ -1361,6 +1396,8 @@ def build_parser():
         p = sub.add_parser(name); p.add_argument("browser"); p.set_defaults(fn=fn)
     p = sub.add_parser("doctor"); p.set_defaults(fn=cmd_doctor)
     p = sub.add_parser("selftest"); p.set_defaults(fn=cmd_selftest)
+    p = sub.add_parser("report"); p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("autostart"); p.add_argument("rest", nargs="*"); p.set_defaults(fn=cmd_windows_only)
     p = sub.add_parser("run")
     p.add_argument("--ready", default=None)
     p.add_argument("--pre", action="append", default=[])
@@ -1373,6 +1410,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # leading options shared by the friendly launcher
     verbose, tor, config, system, host_net, debug_net = False, None, None, False, False, False
+    restart = False
     while argv and argv[0].startswith("-") and argv[0] != "--":
         a = argv.pop(0)
         if a in ("-v", "--verbose"):
@@ -1387,6 +1425,8 @@ def main(argv=None):
             host_net = True
         elif a == "--debug-net":
             debug_net = True
+        elif a == "--restart":
+            restart = True
         elif a == "--config" and argv:
             config = argv.pop(0)
         elif a.startswith("--config="):
@@ -1407,6 +1447,13 @@ def main(argv=None):
             return winlaunch.turn_off()
         if head == "doctor":
             return winlaunch.doctor(default_config(config))
+        if head == "autostart":
+            rest = [a.lower() for a in argv[1:]]
+            if rest in (["--off"], ["off"], ["steam", "--off"]):
+                return winlaunch.autostart_off()
+            if rest == ["steam"]:
+                return winlaunch.autostart_on("steam")
+            sys.exit("usage: bypass autostart steam | bypass autostart --off")
         if head in LINUX_ONLY:
             print(f"bypass: '{head}' is not needed on Windows (see: bypass help).", file=sys.stderr)
             return 0
@@ -1434,16 +1481,16 @@ def main(argv=None):
         if not cmd:
             sys.exit("usage: bypass -- COMMAND [ARGS...]")
         return friendly_run(cmd, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net,
-                            debug_net=debug_net)
+                            debug_net=debug_net, restart=restart)
     apps = raw_config(cfg_path).get("apps") or {}
     if head.lower() in apps:
         app = apps[head.lower()]
         return friendly_run(list(app["cmd"]) + argv[1:], cfg_path, app=app, tor=tor,
                             verbose=verbose, label=head.lower(), system=system, host_net=host_net,
-                            debug_net=debug_net)
+                            debug_net=debug_net, restart=restart)
     if shutil.which(head) or os.path.isfile(head) or (IS_WINDOWS and winlaunch.locate(head)):
         return friendly_run(argv, cfg_path, tor=tor, verbose=verbose, system=system, host_net=host_net,
-                            debug_net=debug_net)
+                            debug_net=debug_net, restart=restart)
     sys.exit(f"bypass: '{head}' is not a bypass command, a saved app, or a program on your PATH.\n"
              "        See: bypass help")
 

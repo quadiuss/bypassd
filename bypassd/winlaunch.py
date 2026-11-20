@@ -28,6 +28,7 @@ import time
 
 from . import proxy as proxymod
 from .policy import DEFAULTS, load_config
+from .wintcp import ConnSnapshot
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -35,11 +36,18 @@ CHROMIUM = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe",
             "helium.exe", "thorium.exe", "yandex.exe", "cromite.exe"}
 SYSTEM_PROXY_APPS = {"firefox.exe", "zen.exe", "librewolf.exe", "floorp.exe", "waterfox.exe",
                      "steam.exe", "robloxplayerbeta.exe", "robloxplayerlauncher.exe",
-                     "bloxstrap.exe", "fishstrap.exe", "roblox.exe"}
+                     "bloxstrap.exe", "fishstrap.exe", "roblox.exe",
+                     "robloxplayerinstaller.exe"}
 # A launcher that starts the real program and exits: keep the proxy up while these run.
-WATCH = {"bloxstrap.exe": ["RobloxPlayerBeta.exe"], "fishstrap.exe": ["RobloxPlayerBeta.exe"],
-         "robloxplayerlauncher.exe": ["RobloxPlayerBeta.exe"],
+# The Roblox player hands over to its installer to update, and the installer starts the new
+# player; either may be the one bypass started.
+_ROBLOX_CHAIN = ["RobloxPlayerInstaller.exe", "RobloxPlayerBeta.exe"]
+WATCH = {"bloxstrap.exe": _ROBLOX_CHAIN, "fishstrap.exe": _ROBLOX_CHAIN,
+         "robloxplayerlauncher.exe": _ROBLOX_CHAIN,
+         "robloxplayerbeta.exe": _ROBLOX_CHAIN, "robloxplayerinstaller.exe": _ROBLOX_CHAIN,
          "steam.exe": ["steam.exe", "steamwebhelper.exe"]}
+# Bloxstrap and Fishstrap open their settings window unless told to start the player.
+PLAYER_FLAG = {"bloxstrap.exe": "-player", "fishstrap.exe": "-player"}
 SINGLE_INSTANCE = {"steam.exe": "Steam", "firefox.exe": "Firefox", "zen.exe": "Zen",
                    "robloxplayerbeta.exe": "Roblox", **{c: "this browser" for c in CHROMIUM}}
 
@@ -173,6 +181,10 @@ def resolve_cmd(cmd):
         found = locate(cmd[0])
         if found:
             cmd[0] = found
+    flag = PLAYER_FLAG.get(ntpath.basename(cmd[0]).lower()) if cmd else None
+    if flag and not any(a.lower() == flag for a in cmd[1:]):
+        # A roblox-player: link stays an argument of -player, as Roblox's own handler passes it.
+        cmd.insert(1, flag)
     return cmd
 
 
@@ -218,6 +230,35 @@ def pid_alive(pid):
 
 
 _NO_WINDOW = 0x08000000 if IS_WINDOWS else 0       # CREATE_NO_WINDOW
+
+
+def wait_handoff(images, is_running=None, sleep=time.sleep, grace=3):
+    """Wait while any of `images` runs. A launcher may exit a moment before the program it
+    hands over to appears, so "nothing runs" must hold for `grace` checks in a row."""
+    is_running = is_running or running
+    quiet = 0
+    while quiet < grace:
+        if any(is_running(i) for i in images):
+            quiet = 0
+        else:
+            quiet += 1
+        sleep(2 if quiet == 0 else 1)
+
+
+STEAM_IMAGES = ("steam.exe", "steamwebhelper.exe")
+
+
+def shutdown_steam(exe, is_running=None, sleep=time.sleep, timeout=60, popen=subprocess.Popen):
+    """Ask the running Steam to exit (as Steam menu > Exit does) and wait for it. Never kills
+    Steam: a forced stop can corrupt a download in progress. True once Steam is gone."""
+    is_running = is_running or running
+    popen([exe, "-shutdown"], creationflags=_NO_WINDOW)
+    for _ in range(int(timeout)):
+        if not any(is_running(i) for i in STEAM_IMAGES):
+            sleep(2)                     # let Steam release its single-instance lock
+            return True
+        sleep(1)
+    return False
 
 
 # ---------------------------------------------------------------------------- system proxy
@@ -269,6 +310,25 @@ class WinReg:
         except OSError:
             pass
 
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def get_run(self, name):
+        try:
+            with self.w.OpenKey(self.w.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+                return self.w.QueryValueEx(k, name)[0]
+        except OSError:
+            return None
+
+    def set_run(self, name, command):
+        with self.w.CreateKeyEx(self.w.HKEY_CURRENT_USER, self.RUN_KEY, 0, self.w.KEY_SET_VALUE) as k:
+            if command is None:
+                try:
+                    self.w.DeleteValue(k, name)
+                except OSError:
+                    pass
+            else:
+                self.w.SetValueEx(k, name, 0, self.w.REG_SZ, command)
+
     def per_machine_policy(self):
         """True if group policy makes proxy settings per-machine (HKCU changes are then ignored)."""
         for path in (r"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings",):
@@ -290,6 +350,13 @@ class WinReg:
 
 
 REG_DWORD, REG_SZ = 4, 1
+# Addresses that never go through bypass: this PC, private networks, link-local, the campus
+# login page (so the captive portal keeps working) and Windows' "is there internet?" check
+# (through a proxy it would report "No internet" while everything works).
+PROXY_OVERRIDE = ";".join(["<local>", "localhost", "127.*", "10.*", "192.168.*", "169.254.*",
+                           *(f"172.{n}.*" for n in range(16, 32)), "[::1]",
+                           "login.iisc.ac.in", "www.msftconnecttest.com",
+                           "ipv6.msftconnecttest.com", "www.msftncsi.com"])
 
 
 class SystemProxy:
@@ -387,7 +454,7 @@ class SystemProxy:
         self.reg.write({
             "ProxyEnable": [1, REG_DWORD],
             "ProxyServer": [f"127.0.0.1:{port}", REG_SZ],
-            "ProxyOverride": ["<local>;localhost;127.*;10.*;192.168.*;172.16.*", REG_SZ],
+            "ProxyOverride": [PROXY_OVERRIDE, REG_SZ],
             "AutoConfigURL": None,      # a PAC script would override the manual setting
             "AutoDetect": [0, REG_DWORD],
         })
@@ -507,7 +574,7 @@ def _log_to(path, verbose):
 
 
 def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, hold=False,
-        reg=None, sd=None, host_net=False, info=None):
+        reg=None, sd=None, host_net=False, info=None, restart=False):
     """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
     keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
     from .frontproxy import FrontProxy
@@ -535,9 +602,29 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         cmd = resolve_cmd(cmd)
         exe = ntpath.basename(cmd[0]).lower()
         if exe in SINGLE_INSTANCE and running(ntpath.basename(cmd[0])):
-            sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
-                     " first\n        (for Steam: Steam menu > Exit); otherwise the new window only"
-                     " reconnects to the running copy.")
+            held = sysproxy.holder() if sysproxy else None
+            if held and not restart:
+                sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open through bypass (run {held},"
+                         " for example the one started at sign-in).\n        Nothing to do; it is"
+                         " already bypassed.")
+            if exe == "steam.exe" and restart:
+                print("bypass: asking the open Steam to exit (as Steam menu > Exit does)...",
+                      file=sys.stderr)
+                if not shutdown_steam(cmd[0]):
+                    sys.exit("bypass: Steam did not exit within a minute (a download or update may be"
+                             " finishing).\n        Try again when it is done, or use Steam menu > Exit.")
+                for _ in range(30):         # the bypass run that held Steam ends a moment later
+                    if not (sysproxy and sysproxy.holder()):
+                        break
+                    time.sleep(1)
+            elif exe == "steam.exe":
+                sys.exit("bypass: Steam is already open outside bypass (it starts with Windows by default),"
+                         "\n        so a new window would only reconnect to it. Either:\n"
+                         "          bypass --restart steam      close it cleanly and reopen it through bypass\n"
+                         "          bypass autostart steam      make Steam start through bypass at sign-in")
+            else:
+                sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
+                         " first;\n        otherwise the new window only reconnects to the running copy.")
         mode = capture_mode(cmd[0], force_system)
         if host_net and mode == "system":
             mode = "env"           # Linux --host-net: there is no Windows proxy setting
@@ -562,7 +649,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
-    close_handle = None
+    close_handle = snap = None
     try:
         if mode == "system":
             for note in sysproxy.notes():
@@ -572,6 +659,10 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                 print("bypass: note: " + store_roblox_note(fam), file=sys.stderr)
             sysproxy.enable(port, restore_command() if IS_WINDOWS else None)
             close_handle = on_console_close(sysproxy.disable)
+        if IS_WINDOWS:
+            # Which programs connect around the proxy (for `bypass report`).
+            snap = ConnSnapshot(os.path.join(run_dir, "connections.txt"),
+                                also=[tor_proc.pid] if tor_proc else ()).start()
         if hold:
             print(f"bypass: on. Programs that follow the Windows proxy setting now use the bypass.\n"
                   f"        Start Roblox, Steam or a browser normally. Press Ctrl-C to turn it off.",
@@ -585,16 +676,23 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         while child.poll() is None:
             time.sleep(0.5)
         rc = child.returncode
-        for image in WATCH.get(ntpath.basename(cmd[0]).lower(), []):
+        images = WATCH.get(ntpath.basename(cmd[0]).lower())
+        if images:
             # The launcher handed over to the real program: stay up while it runs.
-            while running(image):
-                time.sleep(2)
+            wait_handoff(images)
     except KeyboardInterrupt:
         rc = 130
     except RuntimeError as e:
         print(f"bypass: {e}", file=sys.stderr)
         rc = 1
     finally:
+        if snap is not None:
+            snap.stop()
+        if IS_WINDOWS and not hold and ntpath.basename(cmd[0]).lower() == "steam.exe":
+            try:
+                autostart_reassert(sd)
+            except OSError:
+                pass
         if mode == "system":
             sysproxy.disable()
         del close_handle
@@ -606,6 +704,102 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     if rc not in (0, 130):
         print(f"bypass: details in {log_path}", file=sys.stderr)
     return rc
+
+
+# ---------------------------------------------------------------------------- autostart
+
+AUTOSTART_NAME = "bypass-steam"    # bypass's own sign-in entry
+STEAM_RUN_NAME = "Steam"           # Steam's sign-in entry, set aside while autostart is on
+
+
+def bypass_command(args):
+    """Command line that runs bypass without a console window (for sign-in entries)."""
+    exe = sys.executable
+    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(w):
+        exe = w
+    return f'"{exe}" -m bypassd {args}'
+
+
+def _autostart_file(sd):
+    return os.path.join(sd, "autostart-backup.json")
+
+
+def _autostart_data(sd):
+    try:
+        with open(_autostart_file(sd)) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def autostart_on(app, sd=None, reg=None, command=None):
+    """Make Steam start through bypass at sign-in. bypass adds its own HKCU Run entry and
+    sets Steam's own entry aside (saved, put back by autostart_off), so Steam does not also
+    start outside bypass. A separate name also means a "disabled" mark Task Manager keeps for
+    Steam's entry does not apply to bypass's."""
+    if app != "steam":
+        sys.exit("bypass: autostart supports: steam")
+    sd = sd or state_dir()
+    reg = reg or WinReg()
+    data = _autostart_data(sd) or {"steam_entry": None}
+    steam_entry = reg.get_run(STEAM_RUN_NAME)
+    if steam_entry:
+        data["steam_entry"] = steam_entry
+        reg.set_run(STEAM_RUN_NAME, None)
+    os.makedirs(sd, exist_ok=True)
+    with open(_autostart_file(sd), "w") as fh:
+        json.dump(data, fh)
+    reg.set_run(AUTOSTART_NAME, command or bypass_command("steam -silent"))
+    print("bypass: Steam now starts through bypass when you sign in to Windows.\n"
+          "        Undo: bypass autostart --off")
+    return 0
+
+
+def autostart_reassert(sd=None, reg=None):
+    """Steam may write its own sign-in entry back (its "Run Steam when my computer starts"
+    setting). While autostart is on, set it aside again so Steam does not start twice."""
+    sd = sd or state_dir()
+    data = _autostart_data(sd)
+    if data is None:
+        return False
+    reg = reg or WinReg()
+    steam_entry = reg.get_run(STEAM_RUN_NAME)
+    if not steam_entry:
+        return False
+    data["steam_entry"] = steam_entry
+    with open(_autostart_file(sd), "w") as fh:
+        json.dump(data, fh)
+    reg.set_run(STEAM_RUN_NAME, None)
+    return True
+
+
+def autostart_off(sd=None, reg=None, quiet=False):
+    sd = sd or state_dir()
+    reg = reg or WinReg()
+    data = _autostart_data(sd)
+    reg.set_run(AUTOSTART_NAME, None)
+    if data is None:
+        if not quiet:
+            print("bypass: autostart is not on.")
+        return 0
+    # Put Steam's entry back only if Steam has not written a new one meanwhile.
+    if data.get("steam_entry") and not reg.get_run(STEAM_RUN_NAME):
+        reg.set_run(STEAM_RUN_NAME, data["steam_entry"])
+    os.unlink(_autostart_file(sd))
+    if not quiet:
+        print("bypass: Steam's own sign-in setting is back." if data.get("steam_entry")
+              else "bypass: removed the sign-in entry (Steam did not start at sign-in before).")
+    return 0
+
+
+def autostart_status(sd=None, reg=None):
+    """'off', 'on', or 'twice' (Steam put its own entry back: it also starts outside bypass)."""
+    sd = sd or state_dir()
+    reg = reg or WinReg()
+    if not reg.get_run(AUTOSTART_NAME):
+        return "off"
+    return "twice" if reg.get_run(STEAM_RUN_NAME) else "on"
 
 
 def turn_off(sd=None, reg=None):
@@ -640,6 +834,13 @@ def doctor(cfg_path):
         pass
     print(f"  {'ok ' if steam else '-- '}  Steam     {steam or 'not found (bypass steam needs it)'}")
     print(f"  {'ok ' if roblox else '-- '}  Roblox    {roblox or 'not found (bypass roblox needs it)'}")
+    if IS_WINDOWS:
+        st = autostart_status()
+        if st == "twice":
+            print("  !!   Autostart: Steam added its own sign-in entry back, so it also starts outside "
+                  "bypass. Run: bypass autostart steam")
+        elif st == "on":
+            print("  ok   Autostart: Steam starts through bypass at sign-in")
     cfg = load_config(cfg_path)
     print(f"Config:  {cfg_path}  ({len(cfg.get('rules', []))} blocked sites, {len(cfg.get('apps') or {})} apps)")
     print(f"State:   {state_dir()}")

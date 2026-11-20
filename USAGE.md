@@ -126,6 +126,15 @@ Settings are in `%APPDATA%\bypassd\config.json`, logs in
 `%LOCALAPPDATA%\bypassd\runs`. The browser certificate commands and
 `bypass desktop` are Linux-only and not needed on Windows.
 
+- **Steam is already open** (it starts with Windows by default): `bypass --restart steam`
+  asks it to exit, the same as Steam menu > Exit (it is never killed, so a download
+  in progress is safe), waits up to a minute, then reopens it through bypass.
+- **Start Steam through bypass at sign-in:** `bypass autostart steam` replaces Steam's
+  own "start with Windows" entry; `bypass autostart --off` (or uninstalling bypass)
+  puts the original back. If Steam rewrites its entry, `bypass doctor` says so.
+- **Bloxstrap / Fishstrap** are started with `-player`, so Roblox opens directly instead
+  of their settings window. bypass stays on while Roblox updates itself and restarts.
+
 ## Files
 
 - Settings: `~/.config/bypassd/config.json`
@@ -134,6 +143,12 @@ Settings are in `%APPDATA%\bypassd\config.json`, logs in
 
 ## When something goes wrong
 
+`bypass report` writes one zip with the recent logs, the settings and the apps' own logs
+(Steam, Roblox, Bloxstrap, Ubisoft Connect, Sober). Your user name, SteamID, e-mail
+addresses and login tokens are removed; bypass never sends it anywhere. Look through it,
+then share it with whoever helps you. On Windows it also lists programs that connected to
+the web around bypass.
+
 | Message | Meaning |
 |---|---|
 | `could not reach: <site>` | Use `bypass --tor ...`, or `bypass block <site> --tunnel` |
@@ -141,7 +156,7 @@ Settings are in `%APPDATA%\bypassd\config.json`, logs in
 | `the local certificate authority was renewed` | You added a site; re-run `bypass trust-browser ...` if you use a browser |
 | `Tor did not finish connecting` | Your network may block Tor at that moment; try again |
 | `could not reach: <site>` | Try `bypass --tor <program>` for that program; some sites refuse every method except Tor |
-| `... is already open outside bypass` | Close that program completely, then run the command again |
+| `... is already open outside bypass` | Close that program completely, then run the command again (Steam on Windows: `bypass --restart steam`) |
 | A site loads through `--tor` but shows "access denied" or a captcha | That site refuses Tor itself (seen with Epic Games and minecraft.net); `bypass` cannot fix that |
 | `the app rejected the bypass certificate` | Run `bypass trust-browser firefox` (or `chromium`) once |
 
