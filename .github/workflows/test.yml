@@ -189,7 +189,7 @@ jobs:
             $ch = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
             $ch.ChainPolicy.RevocationMode = 'NoCheck'
             $ok = $ch.Build($c)
-            Write-Output ("{0}: {1} {2}" -f $c.Subject, $ok, (($ch.ChainStatus | ForEach-Object Status) -join ','))
+            Write-Host ("{0}: {1} {2}" -f $c.Subject, $ok, (($ch.ChainStatus | ForEach-Object Status) -join ','))
             return $ok
           }
           $good = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt"
