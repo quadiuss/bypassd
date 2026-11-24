@@ -16,6 +16,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: bundles
+          retention-days: 14
           path: |
             dist/bypass-linux.pyz
             dist/bypass-windows.zip
@@ -219,6 +220,7 @@ jobs:
         if: always()
         with:
           name: windows-report
+          retention-days: 7
           path: ${{ runner.temp }}/report
       - name: Live - real Roblox installer and player through bypass
         shell: pwsh
@@ -332,6 +334,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: installer
+          retention-days: 14
           path: dist/Bypass-Setup-*.exe
       - name: Install, use, upgrade, uninstall
         shell: pwsh
@@ -343,6 +346,7 @@ jobs:
         if: always()
         with:
           name: installer-screenshots
+          retention-days: 7
           path: ${{ runner.temp }}/shots
 
   windivert-check:

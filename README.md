@@ -35,9 +35,8 @@ from a friend). Pass them around however you like: WhatsApp, Drive, USB.
 | **Windows** (portable) | `bypass-windows.zip` (11 MB, Python included) | Unzip; **Open Bypass.cmd** runs the app from the folder, **Install.cmd** installs it with the `bypass` command |
 | **Linux** | `bypass-linux.pyz` (130 KB, one file) | `python3 bypass-linux.pyz install` |
 
-The Windows installer comes from CI (the `installer` artifact of the tests
-workflow) or from `release/windows/build-installer.ps1` on a Windows PC; see
-[docs/DESKTOP-APP.md](docs/DESKTOP-APP.md). Remove it in **Settings > Apps >
+Download them from the repository's **Releases** page: every version is
+published there automatically after its tests pass ([docs/RELEASING.md](docs/RELEASING.md)). Remove it in **Settings > Apps >
 Installed apps > Bypass**; the zip version with `bypass uninstall`. Your
 settings are kept unless you choose otherwise. Updating: install the newer
 version over the old one.

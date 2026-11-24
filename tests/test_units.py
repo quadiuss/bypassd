@@ -498,3 +498,13 @@ def test_expired_leaf_is_reissued():
     finally:
         camod._expires_soon = orig
     assert open(again).read() != before
+
+
+def test_version_is_the_same_in_both_places():
+    """The release workflow refuses to publish when these differ: catch it at push time."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "pyproject.toml")) as fh:
+        toml = re.search(r'^version = "(.*)"', fh.read(), re.M).group(1)
+    from bypassd import __version__
+    assert toml == __version__

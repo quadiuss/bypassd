@@ -1,0 +1,179 @@
+name: release
+
+# A GitHub Release for every new version, with no manual step:
+#
+#   1. You change the version in pyproject.toml (and bypassd/__init__.py) and push to main.
+#   2. The "tests" workflow builds the files and tests them (the installer is installed,
+#      used and uninstalled on a real Windows machine).
+#   3. When "tests" succeeded, this workflow checks whether release v<version> exists. If
+#      not, it publishes exactly the files that run built and tested: Bypass-Setup-<v>.exe,
+#      bypass-windows.zip, bypass-linux.pyz and SHA256SUMS.txt.
+#
+# Pushes that keep the same version change nothing (the release already exists). To publish
+# again by hand: Actions > release > Run workflow (optionally with a tests run id).
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID of a successful 'tests' run on main to publish (empty: the latest one)"
+        required: false
+
+permissions:
+  contents: write      # create the release and its tag
+  actions: read        # download the files the tests run built
+
+# No concurrency group: GitHub would cancel a *pending* release run when another one queues,
+# silently skipping a version. Two runs for the same version are harmless: the second one sees
+# the finished release (or fails visibly because the tag exists).
+
+jobs:
+  release:
+    # Only after tests passed for a push to main (never for a pull request), or by hand.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Which tests run to publish
+        id: run
+        env:
+          EVENT: ${{ github.event_name }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          INPUT_ID: ${{ inputs.run_id }}
+        run: |
+          if [ "$EVENT" = workflow_run ]; then
+            id="$WR_ID"
+          elif [ -n "$INPUT_ID" ]; then
+            id="$INPUT_ID"
+          else
+            id=$(gh run list -w tests -b main -e push -s success -L 1 --json databaseId -q '.[0].databaseId')
+          fi
+          case "$id" in ''|*[!0-9]*) echo "no usable tests run id: '$id'"; exit 1;; esac
+          read -r concl branch event sha < <(gh run view "$id" --json conclusion,headBranch,event,headSha \
+              -q '"\(.conclusion) \(.headBranch) \(.event) \(.headSha)"')
+          if [ "$concl" != success ] || [ "$branch" != main ] || [ "$event" != push ]; then
+            echo "tests run $id is '$concl' on '$branch' ($event): only successful pushes to main are published"
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Publishing from tests run $id (commit $sha)"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.run.outputs.sha }}
+          fetch-depth: 0          # tags and history, for the list of changes
+
+      - name: Version, and whether it is already released
+        id: ver
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          code=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' bypassd/__init__.py)
+          if [ -z "$ver" ] || [ "$ver" != "$code" ]; then
+            echo "::error::version mismatch: pyproject.toml '$ver', bypassd/__init__.py '$code'"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          # Complete = published (not a draft) with all four files. A release left incomplete
+          # by an interrupted run is removed and made again, instead of blocking forever.
+          if info=$(gh release view "v$ver" --json isDraft,assets -q '"\(.isDraft) \(.assets|length)"' 2>/dev/null); then
+            if [ "$info" = "false 4" ]; then
+              echo "Release v$ver already exists: nothing to do."
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Release v$ver is incomplete ($info): removing it to publish it again."
+            gh release delete "v$ver" --yes --cleanup-tag
+          fi
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+          # Not "Latest" if a higher version is already released (runs can finish out of order).
+          top=$(git ls-remote --tags origin 'refs/tags/v*' | sed 's#.*refs/tags/v##; s#\^{}##' | sort -uV | tail -1)
+          if [ -n "$top" ] && [ "$(printf '%s\n%s\n' "$top" "$ver" | sort -V | tail -1)" != "$ver" ]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download the bundles the tests built
+        if: steps.ver.outputs.exists == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: bundles
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Download the installer the tests built and installed
+        if: steps.ver.outputs.exists == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: installer
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Check the files and write checksums
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          cd dist
+          ls -l
+          for f in "Bypass-Setup-$VER.exe" bypass-windows.zip bypass-linux.pyz; do
+            [ -s "$f" ] || { echo "::error::missing $f in the tests run's files"; exit 1; }
+          done
+          sha256sum "Bypass-Setup-$VER.exe" bypass-windows.zip bypass-linux.pyz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          prev=$(git tag --list 'v*' --sort=-v:refname --merged "$SHA" | head -1)
+          {
+            echo "## Install on Windows"
+            echo
+            echo "1. Download **Bypass-Setup-$VER.exe** below and double-click it."
+            echo "2. Windows SmartScreen may say \"Windows protected your PC\": the installer is not"
+            echo "   code-signed. Click **More info**, then **Run anyway**."
+            echo "3. Open **Bypass** from the Start menu, choose an app and press **Start**."
+            echo
+            echo "No administrator rights are needed. Installing over an older version keeps your"
+            echo "settings. Remove it in Settings > Apps > Installed apps > Bypass."
+            echo
+            echo "Other files: **bypass-windows.zip** is the portable Windows version (unzip, then"
+            echo "*Open Bypass.cmd*); **bypass-linux.pyz** is for Linux (\`python3 bypass-linux.pyz install\`)."
+            echo "**SHA256SUMS.txt** lets you check that a download is complete."
+            echo
+            if [ -n "$prev" ]; then
+              echo "## Changes since $prev"
+              range="$prev..$SHA"
+            else
+              echo "## Changes"
+              range="$SHA"
+            fi
+            echo
+            git log --no-merges --format='- %s' "$range" | head -60
+          } > notes.md
+          cat notes.md
+
+      - name: Publish release v${{ steps.ver.outputs.version }}
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          SHA: ${{ steps.run.outputs.sha }}
+          LATEST: ${{ steps.ver.outputs.latest }}
+        run: |
+          gh release create "v$VER" --target "$SHA" --title "Bypass $VER" --notes-file notes.md --latest="$LATEST" \
+            "dist/Bypass-Setup-$VER.exe" dist/bypass-windows.zip dist/bypass-linux.pyz dist/SHA256SUMS.txt
+          gh release view "v$VER"

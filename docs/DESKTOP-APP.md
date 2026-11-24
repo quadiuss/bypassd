@@ -86,6 +86,8 @@ Inno Setup 6, per user (`PrivilegesRequired=lowest`), into `%LOCALAPPDATA%\Progr
 
 ## Building a release
 
+Normally automatic: bump the version and push; see [RELEASING.md](RELEASING.md). By hand:
+
 1. On Linux: `release/build-bundles.sh` → `dist/bypass-linux.pyz`, `dist/bypass-windows.zip`
    (downloads the embeddable Python once, checked against a pinned SHA-256).
 2. The installer, either:
