@@ -198,3 +198,19 @@ def test_running_issuer_notices_a_replaced_ca(tmp_path, monkeypatch):
     assert open(leaf).read() != first
     if HAVE_OPENSSL:
         assert subprocess.run(["openssl", "verify", "-CAfile", crt, leaf], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not HAVE_OPENSSL, reason="needs openssl")
+def test_relay_leaf_names_a_valid_revocation_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("BYPASSD_PURE_X509", "1")
+    sd = str(tmp_path)
+    winrelay.ensure(sd, ["dmx.upc.ubisoft.com"], FakeStore(), lambda *_: None)
+    leaf = tmp_path / "leaves" / "dmx.upc.ubisoft.com.v2.crt"
+    cdp = subprocess.run(["openssl", "x509", "-in", str(leaf), "-noout", "-ext", "crlDistributionPoints"],
+                         capture_output=True, text=True).stdout
+    assert "URI:file:///" in cdp and "bypass-relay.crl" in cdp
+    pem = tmp_path / "crl.pem"
+    subprocess.run(["openssl", "crl", "-inform", "DER", "-in", winrelay.crl_path(sd), "-out", str(pem)], check=True)
+    r = subprocess.run(["openssl", "verify", "-crl_check", "-CAfile", str(tmp_path / "ca" / "ca.crt"),
+                        "-CRLfile", str(pem), str(leaf)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr

@@ -184,29 +184,29 @@ jobs:
           if (-not (Test-Path "Cert:\LocalMachine\Root\$thumb")) { Write-Output "CA not in the store"; exit 1 }
           # A leaf for another site, signed by the same CA: Windows must refuse it (name constraints).
           python -c "import sys; from bypassd import x509lite as x; ca=open(sys.argv[1]+'/ca/ca.crt').read(); k=open(sys.argv[1]+'/ca/ca.key').read(); c,_=x.make_leaf('www.google.com', ca, k); open(sys.argv[2],'w').write(c)" $sd "$env:RUNNER_TEMP\evil.crt"
-          function Check($path) {
+          function Check($path, $revocation) {
             $c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($path)
             $ch = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
-            $ch.ChainPolicy.RevocationMode = 'NoCheck'
+            $ch.ChainPolicy.RevocationMode = $revocation
+            $ch.ChainPolicy.RevocationFlag = 'ExcludeRoot'
             $ok = $ch.Build($c)
             Write-Host ("{0}: {1} {2}" -f $c.Subject, $ok, (($ch.ChainStatus | ForEach-Object Status) -join ','))
             return $ok
           }
-          $good = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt"
-          $evil = Check "$env:RUNNER_TEMP\evil.crt"
+          $good = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt" 'NoCheck'
+          $evil = Check "$env:RUNNER_TEMP\evil.crt" 'NoCheck'
+          $revok = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt" 'Online'   # the leaf names a file:/// CRL
           if (-not $good) { Write-Output "Windows does not accept the relay leaf"; exit 1 }
           if ($evil) { Write-Output "Windows accepted a leaf outside the name constraints"; exit 1 }
-          # End to end: curl (Schannel, Windows trust) -> bypass -> relay -> real DMX without a name
-          bypass -v "$env:WINDIR\System32\curl.exe" -sv --ssl-no-revoke -m 20 https://dmx.upc.ubisoft.com/ 2>&1 | Select-Object -Last 25
-          Write-Output "curl exit (52/56 = server closed after TLS, fine; 35/60 = TLS failed): $LASTEXITCODE"
+          if (-not $revok) { Write-Output "Windows cannot check the relay leaf's revocation"; exit 1 }
+          # End to end: Windows' curl (Schannel, revocation checks ON) -> bypass -> relay -> real DMX
+          bypass -v "$env:WINDIR\System32\curl.exe" -sv -m 20 https://dmx.upc.ubisoft.com/ 2>&1 | Select-Object -Last 25
           $code = $LASTEXITCODE
-          Write-Output "--- the same with revocation checks on (record only: Ubisoft Connect's behaviour is unknown)"
-          bypass "$env:WINDIR\System32\curl.exe" -s -m 20 -o NUL https://dmx.upc.ubisoft.com/ 2>&1 | Select-Object -Last 3
-          Write-Output "curl exit with revocation checks: $LASTEXITCODE"
+          Write-Output "curl exit (52/56 = server closed after TLS, fine; 35/60 = TLS failed): $code"
           $log = Get-Content (Get-Content "$sd\last-run.txt")
           $log | Select-String 'dmx'
           if (-not ($log -match 'dmx.upc.ubisoft.com: local TLS up')) { Write-Output "relay did not run"; exit 1 }
-          if ($log -match 'relay refused') { Write-Output "relay refused the upstream"; exit 1 }
+          if ($log -match 'relay refused|untrusted-cert') { Write-Output "relay or app refused"; exit 1 }
           if ($code -eq 35 -or $code -eq 60) { exit 1 }
           bypass relay --off
           if (Test-Path "Cert:\LocalMachine\Root\$thumb") { Write-Output "CA left in the store"; exit 1 }

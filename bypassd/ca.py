@@ -71,6 +71,15 @@ class LeafIssuer:
         self._cache = {}
         self._ca_stamp = self._stamp()
 
+    def _crl_url(self):
+        """Set by the Windows relay (crl.url next to the CA): leaves then name the CA's
+        revocation list, which Windows apps that check revocation need."""
+        try:
+            with open(os.path.join(os.path.dirname(self.ca_crt), "crl.url")) as fh:
+                return fh.read().strip() or None
+        except OSError:
+            return None
+
     def _made_by_python(self):
         """Leaves are made by the same tool as their CA: x509lite writes PKCS#1 keys."""
         try:
@@ -117,7 +126,7 @@ class LeafIssuer:
                     ca_pem = fh.read()
                 with open(self.ca_key) as fh:
                     ca_key = fh.read()
-                cert_pem, key_pem = x509lite.make_leaf(host, ca_pem, ca_key)
+                cert_pem, key_pem = x509lite.make_leaf(host, ca_pem, ca_key, crl_url=self._crl_url())
                 tmp = os.path.join(self.leaf_dir, f".tmp-{host}-{os.getpid()}")
                 x509lite.write_private(tmp + ".key", key_pem)
                 with open(tmp + ".crt", "w") as fh:

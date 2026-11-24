@@ -135,6 +135,7 @@ def ensure(sd, domains, store=None, out=print):
             return "declined"        # never forget a CA that Windows still trusts
         _drop_files(sd)
         crt_path, key_path = init_ca(d, domains, cn=RELAY_CN, pure=True)
+        refresh_crl(sd, force=True)
         leaves = LeafIssuer(crt_path, key_path, os.path.join(sd, "leaves"))
         for x in domains:            # made now: a 2048-bit key takes a second or two in Python
             leaves.leaf(x)
@@ -150,6 +151,34 @@ def ensure(sd, domains, store=None, out=print):
     out("bypass: the certificate was not installed (the dialog was declined?). The relay sites\n"
         "        will not work until you run the command again and click Yes.")
     return "declined"
+
+
+def crl_path(sd):
+    return os.path.join(_paths(sd)[0], "bypass-relay.crl")
+
+
+def refresh_crl(sd, force=False, max_age=7 * 86400):
+    """Write the CA's (empty) revocation list where the leaves point (file:///...). Valid 30
+    days; renewed when older than a week, at the start of each run that uses the relay."""
+    import pathlib
+    import time
+    d = _paths(sd)[0]
+    path = crl_path(sd)
+    try:
+        if not force and time.time() - os.path.getmtime(path) < max_age:
+            return path
+    except OSError:
+        pass
+    with open(os.path.join(d, "ca.crt")) as fh:
+        ca = fh.read()
+    with open(os.path.join(d, "ca.key")) as fh:
+        key = fh.read()
+    with open(path + ".tmp", "wb") as fh:
+        fh.write(x509lite.make_crl(ca, key))
+    os.replace(path + ".tmp", path)
+    with open(os.path.join(d, "crl.url"), "w") as fh:
+        fh.write(pathlib.Path(os.path.abspath(path)).as_uri())
+    return path
 
 
 def status(sd, store=None, domains=None):

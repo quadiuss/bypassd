@@ -637,6 +637,10 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         st = winrelay.status(sd, domains=winrelay.relay_domains(cfg))
         if st == "ok":
             eff["relay"] = "rules"
+            try:
+                winrelay.refresh_crl(sd)
+            except OSError as e:
+                print(f"bypass: note: could not renew the relay's revocation list: {e}", file=sys.stderr)
         else:
             print("bypass: note: relay sites are set but Windows does not trust the relay "
                   "certificate;\n        run: bypass relay --repair", file=sys.stderr)

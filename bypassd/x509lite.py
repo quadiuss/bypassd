@@ -262,11 +262,16 @@ def make_ca(cn, permitted_domains, days=3650, bits=2048):
     return pem(der), key_pem(key)
 
 
-def make_leaf(host, ca_cert_pem, ca_key_pem, days=30, key=None, bits=2048):
-    """(cert PEM, key PEM) for `host`, signed by the CA."""
+def make_leaf(host, ca_cert_pem, ca_key_pem, days=30, key=None, bits=2048, crl_url=None):
+    """(cert PEM, key PEM) for `host`, signed by the CA. `crl_url`: where the CA's revocation
+    list is (Windows apps that check revocation refuse a certificate without one)."""
     ca_key = load_key(ca_key_pem)
     key = key or rsa_key(bits)
-    exts = [ext("2.5.29.17", False, seq(ctx(2, host.encode(), constructed=False))),  # SAN dNSName
+    exts = []
+    if crl_url:
+        # CRLDistributionPoints: DistributionPoint { [0] { fullName [0] { URI [6] } } }
+        exts.append(ext("2.5.29.31", False, seq(seq(ctx(0, ctx(0, tlv(0x86, crl_url.encode())))))))
+    exts += [ext("2.5.29.17", False, seq(ctx(2, host.encode(), constructed=False))),  # SAN dNSName
             ext("2.5.29.19", True, seq()),                                           # not a CA
             ext("2.5.29.15", True, named_bits(b"\xa0")),                              # digitalSignature, keyEncipherment
             ext("2.5.29.37", False, seq(oid("1.3.6.1.5.5.7.3.1"))),                  # serverAuth
@@ -274,6 +279,18 @@ def make_leaf(host, ca_cert_pem, ca_key_pem, days=30, key=None, bits=2048):
             ext("2.5.29.35", False, seq(ctx(0, _key_id(ca_key[0], ca_key[1]), constructed=False)))]
     der = certificate(name(host), cert_subject_der(ca_cert_pem), key, ca_key, exts, days)
     return pem(der), key_pem(key)
+
+
+def make_crl(ca_cert_pem, ca_key_pem, days=30, number=None):
+    """DER of an empty revocation list signed by the CA (nothing this CA issued is revoked)."""
+    ca_key = load_key(ca_key_pem)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    exts = [ext("2.5.29.35", False, seq(ctx(0, _key_id(ca_key[0], ca_key[1]), constructed=False))),
+            ext("2.5.29.20", False, integer(number or int(now.timestamp())))]          # cRLNumber
+    tbs = seq(integer(1), SHA256_RSA, cert_subject_der(ca_cert_pem),
+              _time(now - datetime.timedelta(hours=1)), _time(now + datetime.timedelta(days=days)),
+              ctx(0, seq(*exts)))
+    return seq(tbs, SHA256_RSA, bitstring(_sign(tbs, ca_key[0], ca_key[2])))
 
 
 def write_private(path, text):
