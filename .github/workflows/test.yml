@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pytest
-      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py
+      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py tests/test_relay.py
       - name: Build the student bundles
         run: release/build-bundles.sh
       - uses: actions/upload-artifact@v4
@@ -28,7 +28,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pytest .
       - name: Unit tests (fake registry)
-        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py
+        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py tests/test_relay.py
       - name: bypass help / doctor
         run: |
           bypass help
@@ -171,6 +171,46 @@ jobs:
           Get-Content "$env:RUNNER_TEMP\report\bypass-report\system.json"
           $leak = Get-ChildItem -Recurse -File "$env:RUNNER_TEMP\report" | Select-String -Pattern $env:USERNAME -SimpleMatch
           if ($leak) { $leak | Select-Object -First 5; Write-Output "user name left in the report"; exit 1 }
+      - name: Relay for an intercepted site (Ubisoft DMX) - Windows trusts it only for that site
+        shell: pwsh
+        env:
+          BYPASSD_CERT_STORE: machine   # CI: no one can click the CurrentUser confirmation dialog
+        run: |
+          bypass block dmx.upc.ubisoft.com --relay
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          bypass relay
+          $sd = "$env:LOCALAPPDATA\bypassd"
+          $thumb = (Get-Content "$sd\relay.json" | ConvertFrom-Json).thumbprint
+          if (-not (Test-Path "Cert:\LocalMachine\Root\$thumb")) { Write-Output "CA not in the store"; exit 1 }
+          # A leaf for another site, signed by the same CA: Windows must refuse it (name constraints).
+          python -c "import sys; from bypassd import x509lite as x; ca=open(sys.argv[1]+'/ca/ca.crt').read(); k=open(sys.argv[1]+'/ca/ca.key').read(); c,_=x.make_leaf('www.google.com', ca, k); open(sys.argv[2],'w').write(c)" $sd "$env:RUNNER_TEMP\evil.crt"
+          function Check($path) {
+            $c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($path)
+            $ch = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+            $ch.ChainPolicy.RevocationMode = 'NoCheck'
+            $ok = $ch.Build($c)
+            Write-Output ("{0}: {1} {2}" -f $c.Subject, $ok, (($ch.ChainStatus | ForEach-Object Status) -join ','))
+            return $ok
+          }
+          $good = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt"
+          $evil = Check "$env:RUNNER_TEMP\evil.crt"
+          if (-not $good) { Write-Output "Windows does not accept the relay leaf"; exit 1 }
+          if ($evil) { Write-Output "Windows accepted a leaf outside the name constraints"; exit 1 }
+          # End to end: curl (Schannel, Windows trust) -> bypass -> relay -> real DMX without a name
+          bypass -v "$env:WINDIR\System32\curl.exe" -sv --ssl-no-revoke -m 20 https://dmx.upc.ubisoft.com/ 2>&1 | Select-Object -Last 25
+          Write-Output "curl exit (52/56 = server closed after TLS, fine; 35/60 = TLS failed): $LASTEXITCODE"
+          $code = $LASTEXITCODE
+          Write-Output "--- the same with revocation checks on (record only: Ubisoft Connect's behaviour is unknown)"
+          bypass "$env:WINDIR\System32\curl.exe" -s -m 20 -o NUL https://dmx.upc.ubisoft.com/ 2>&1 | Select-Object -Last 3
+          Write-Output "curl exit with revocation checks: $LASTEXITCODE"
+          $log = Get-Content (Get-Content "$sd\last-run.txt")
+          $log | Select-String 'dmx'
+          if (-not ($log -match 'dmx.upc.ubisoft.com: local TLS up')) { Write-Output "relay did not run"; exit 1 }
+          if ($log -match 'relay refused') { Write-Output "relay refused the upstream"; exit 1 }
+          if ($code -eq 35 -or $code -eq 60) { exit 1 }
+          bypass relay --off
+          if (Test-Path "Cert:\LocalMachine\Root\$thumb") { Write-Output "CA left in the store"; exit 1 }
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:

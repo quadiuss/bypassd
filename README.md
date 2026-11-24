@@ -52,6 +52,7 @@ bypass chrome          # or msedge, brave, helium, firefox; close the browser fi
 bypass on              # every program that follows the Windows proxy setting, until Ctrl-C
 bypass off             # undo the proxy setting if a run was killed
 bypass report          # zip of logs and settings to share (personal data removed)
+bypass block dmx.upc.ubisoft.com --relay   # Ubisoft Connect: see USAGE.md
 ```
 
 The Start menu gets a **bypass** folder with the same shortcuts.
@@ -115,11 +116,11 @@ Pick one:
 
 ```bash
 pipx install bypassd                 # from PyPI (once published)
-pipx install ./bypassd-0.6.1-py3-none-any.whl
+pipx install ./bypassd-0.6.2-py3-none-any.whl
 ```
 
 ```bash
-tar xf bypassd-0.6.1.tar.gz && cd bypassd-0.6.1 && ./install.sh
+tar xf bypassd-0.6.2.tar.gz && cd bypassd-0.6.2 && ./install.sh
 ```
 
 On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs it system-wide.

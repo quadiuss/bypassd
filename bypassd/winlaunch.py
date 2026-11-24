@@ -630,8 +630,16 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         print("bypass: restored the Windows proxy setting left by an earlier run.", file=sys.stderr)
 
     eff = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(cfg)}
-    eff["decoy_names"] = []          # the local-relay fallback needs a trusted CA; not used here
-    eff["relay"] = False
+    eff["decoy_names"] = []          # the automatic relay fallback is not used on Windows:
+    eff["relay"] = False             # only sites added with `bypass block <site> --relay`,
+    if IS_WINDOWS and cfg.get("rules") and any(r.get("mode") == "decoy" for r in cfg["rules"]):
+        from . import winrelay       # and only once Windows trusts the relay certificate
+        st = winrelay.status(sd, domains=winrelay.relay_domains(cfg))
+        if st == "ok":
+            eff["relay"] = "rules"
+        else:
+            print("bypass: note: relay sites are set but Windows does not trust the relay "
+                  "certificate;\n        run: bypass relay --repair", file=sys.stderr)
     tor_proc = None
     if tor:
         tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
@@ -886,6 +894,12 @@ def doctor(cfg_path):
     print(f"  {'ok ' if steam else '-- '}  Steam     {steam or 'not found (bypass steam needs it)'}")
     print(f"  {'ok ' if roblox else '-- '}  Roblox    {roblox or 'not found (bypass roblox needs it)'}")
     if IS_WINDOWS:
+        from . import winrelay
+        sites = winrelay.relay_domains(load_config(cfg_path))
+        if sites:
+            rst = winrelay.status(state_dir(), domains=sites)
+            print(f"  {'ok ' if rst == 'ok' else '!! '}  Relay     {', '.join(sites)}: certificate "
+                  + ("trusted" if rst == "ok" else "NOT trusted -> bypass relay --repair"))
         st = autostart_status()
         if st == "twice":
             print("  !!   Autostart: Steam added its own sign-in entry back, so it also starts outside "

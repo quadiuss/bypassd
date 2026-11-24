@@ -73,11 +73,16 @@ def _path_open(ip, host, path, strategy):
     return verified_http(ip, host, path, strategy, any_status=True)
 
 
-def decoy_candidates(cfg):
+def decoy_candidates(cfg, explicit=False):
     """Names the relay may ask for instead of the real one; None = no name at all (some
     networks intercept by name in any letter case but let a nameless handshake through)."""
     names = list(cfg.get("decoy_names") or [])
-    if cfg.get("relay") is False or not names:      # an empty list has always meant "no relay"
+    relay = cfg.get("relay", True)
+    if relay is False:
+        return []
+    if relay == "rules":                            # Windows: only sites added as relay sites
+        return [*names, None] if explicit else []
+    if not names:                                   # an empty list has always meant "no relay"
         return []
     return [*names, None]
 
@@ -172,7 +177,7 @@ class Policy:
             return Decision("passthrough", reason="rule")
         if mode == "decoy":
             for ip in self.addresses(host, dst_ip):
-                for name in decoy_candidates(self.cfg):
+                for name in decoy_candidates(self.cfg, explicit=True):
                     if self.probe(ip, 443, name, host, self.cfg["probe_path"]):
                         return Decision("decoy", ip, name, "rule")
             return Decision("unreachable", reason="rule=decoy but no decoy candidate works")

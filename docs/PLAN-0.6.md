@@ -360,3 +360,23 @@ Fixed in 0.6.1 from this report:
 Next (Phase 3 on Windows): a pure-Python CA and leaf issuer (the Windows bundle has no
 `openssl`), name-constrained to the relay hosts, installed with `certutil -user -addstore Root`,
 and the relay enabled per rule (`bypass block dmx.upc.ubisoft.com --decoy`).
+
+## 8. Phase 3 built (0.6.2): the relay on Windows
+
+- `bypass block <site> --relay` (`--decoy` still works) makes a relay site. On Windows this
+  creates a CA in pure Python (`x509lite.py`: RSA-2048, SHA-256, nameConstraints limited to the
+  relay sites; checked against `openssl verify -x509_strict` in the tests), issues the site's
+  leaf up front, and adds the CA to the current user's Root store with `certutil -user
+  -addstore Root` (one Windows dialog). Changing the list replaces the CA (the old one is
+  removed from Windows); removing the last site, `bypass relay --off` or uninstall removes it.
+- On Windows the relay is used only for relay sites and only while Windows trusts the CA; the
+  automatic relay fallback stays off. The relay asks the server with no name (TLS 1.2) and
+  checks the real certificate against the real name.
+- Live on campus (2026-11-24): a client trusting the relay CA reached the real
+  `dmx.upc.ubisoft.com` through the Windows-style proxy (CONNECT -> relay -> nameless TLS 1.2,
+  verified Sectigo certificate).
+- CI checks that Windows accepts the DMX leaf and refuses a `www.google.com` leaf from the same
+  CA, and runs Windows' curl (Schannel) through the relay to the real DMX.
+- Open: whether Ubisoft Connect checks revocation strictly (the leaf has no CRL/OCSP; CI
+  records curl's result with revocation checks on), and whether it pins certificates beyond
+  Windows' trust. The campus test answers both: Trackmania starts, or launcher_log.txt says why.

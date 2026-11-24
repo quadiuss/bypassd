@@ -132,6 +132,21 @@ Settings are in `%APPDATA%\bypassd\config.json`, logs in
 - **Start Steam through bypass at sign-in:** `bypass autostart steam` replaces Steam's
   own "start with Windows" entry; `bypass autostart --off` (or uninstalling bypass)
   puts the original back. If Steam rewrites its entry, `bypass doctor` says so.
+- **Ubisoft Connect (and Trackmania, Assassin's Creed, ... through it):** the campus network
+  intercepts Ubisoft's main connection (`dmx.upc.ubisoft.com`) and shows its own certificate,
+  which Ubisoft Connect rightly refuses ("Demux connection is not set up"). Turn on the relay
+  for that one site, once:
+
+      bypass block dmx.upc.ubisoft.com --relay
+
+  Windows asks whether to install a certificate called "bypass relay CA (this PC only)": click
+  Yes. Then start Ubisoft Connect through bypass (`bypass on`, or `bypass steam` for a Ubisoft
+  game on Steam). What this does: bypass makes a certificate authority on your PC that can
+  only vouch for the sites you list (X.509 name constraints, which Windows enforces), ends
+  Ubisoft Connect's encrypted connection on your PC, and connects to Ubisoft's real server
+  itself, checking Ubisoft's real certificate. bypass can therefore read that one site's
+  traffic on your PC; nothing is sent anywhere else. `bypass relay` lists the relay sites;
+  `bypass relay --off` (or uninstalling bypass) removes them and the certificate.
 - **Bloxstrap / Fishstrap** are started with `-player`, so Roblox opens directly instead
   of their settings window. bypass stays on while Roblox updates itself and restarts.
 

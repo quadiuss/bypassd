@@ -306,7 +306,7 @@ class Proxy:
     def dispatch(self, c, d, ip, port, hello, host, name, note=""):
         log(f"{host}:{port} -> {d.mode}"
             + (f" via {d.via}" if d.mode == "tunnel" and d.via else "")
-            + (f" via {d.ip} sni={d.decoy}" if d.mode == "decoy" else "")
+            + (f" via {d.ip} sni={d.decoy or '(none)'}" if d.mode == "decoy" else "")
             + f" ({d.reason}){note}")
         if d.mode == "passthrough":
             self.passthrough(c, ip, port, hello, host, name)

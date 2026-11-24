@@ -194,6 +194,11 @@ def windows_facts(sd):
         facts["memory_integrity"] = "not set (off)"
     facts["autostart"] = _safe(lambda: winlaunch.autostart_status(sd))
     facts["roblox_store_package"] = _safe(winlaunch.store_roblox_family)
+
+    def relay():
+        from . import winrelay
+        return {"status": winrelay.status(sd), "data": winrelay._load(sd)}
+    facts["relay"] = _safe(relay)
     return facts
 
 

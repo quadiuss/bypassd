@@ -990,6 +990,10 @@ Everyday:
 Blocked sites:
   bypass check <host>...             show whether a site is blocked and what will be used
   bypass hosts | block <domain> | unblock <domain>
+  bypass block <domain> --relay      for a site the network intercepts (e.g. Ubisoft:
+                                     dmx.upc.ubisoft.com): bypass relays it through a
+                                     certificate only this PC trusts, only for that site
+  bypass relay [--off]               list the relay sites / remove them and the certificate
 
 Apps:
   bypass apps | add-app <name> -- <program...> | remove-app <name>
@@ -1071,25 +1075,75 @@ def _norm_domain(d):
 def cmd_block(args):
     path = default_config(args.config)
     cfg = raw_config(path)
+    before = _relay_sites(cfg)
     d = _norm_domain(args.domain)
     mode = ("tunnel" if args.tunnel else "decoy" if args.decoy
             else "split" if getattr(args, "split", False) else "auto")
     cfg["rules"] = [r for r in cfg.get("rules", []) if r["suffix"] != d] + [{"suffix": d, "mode": mode}]
     save_config(path, cfg)
-    print(f"Added {d} (and its subdomains), mode {mode}.")
+    print(f"Added {d} (and its subdomains), mode {'relay' if mode == 'decoy' else mode}.")
     if mode == "tunnel":
         print("Tunnel mode needs an exit: launch with `bypass --tor ...`.")
+    if IS_WINDOWS and _relay_sites(cfg) != before:
+        return _sync_relay(cfg)
     return 0
+
+
+def _relay_sites(cfg):
+    from . import winrelay
+    return winrelay.relay_domains(cfg)
+
+
+def _sync_relay(cfg):
+    """Windows: the relay CA follows the relay sites (created, replaced or removed)."""
+    from . import winrelay
+    st = winrelay.ensure(state_dir(), winrelay.relay_domains(cfg))
+    return 0 if st in ("ok", "off") else 1
 
 
 def cmd_unblock(args):
     path = default_config(args.config)
     cfg = raw_config(path)
+    relay_before = _relay_sites(cfg)
     d = _norm_domain(args.domain)
     before = len(cfg.get("rules", []))
     cfg["rules"] = [r for r in cfg.get("rules", []) if r["suffix"] != d]
     save_config(path, cfg)
     print(f"Removed {d}." if len(cfg["rules"]) < before else f"{d} was not in the list.")
+    if IS_WINDOWS and _relay_sites(cfg) != relay_before:
+        return _sync_relay(cfg)
+    return 0
+
+
+def cmd_relay(args):
+    """bypass relay: list the relay sites; --off removes them all and the certificate."""
+    path = default_config(args.config)
+    cfg = raw_config(path)
+    if args.off:
+        cfg["rules"] = [r for r in cfg.get("rules", []) if r.get("mode") != "decoy"]
+        save_config(path, cfg)
+        if IS_WINDOWS:
+            from . import winrelay
+            if winrelay.off(state_dir()) != 0:
+                return 1
+        print("bypass: no relay sites any more.")
+        return 0
+    from . import winrelay
+    sites = winrelay.relay_domains(cfg)
+    if not sites:
+        print("No relay sites. Add one with: bypass block <site> --relay")
+        return 0
+    print("Relay sites (bypass ends the app's TLS here and connects to the real server itself):")
+    for x in sites:
+        print(f"  {x}")
+    if IS_WINDOWS:
+        st = winrelay.status(state_dir(), domains=sites)
+        print("Certificate: " + {"ok": "trusted by Windows for this user",
+                                 "not trusted": "NOT trusted; run: bypass relay --repair",
+                                 "stale": "made for other sites; run: bypass relay --repair",
+                                 "off": "not created yet; run: bypass relay --repair"}[st])
+        if args.repair and st != "ok":
+            return _sync_relay(cfg)
     return 0
 
 
@@ -1351,7 +1405,7 @@ def cmd_run(args):
 
 SUBCOMMANDS = {"help", "init", "check", "probe", "hosts", "block", "unblock", "apps", "add-app",
                "remove-app", "desktop", "trust-browser", "untrust-browser", "nss-trust", "doctor",
-               "selftest", "run", "report", "autostart"}
+               "selftest", "run", "report", "autostart", "relay"}
 
 
 LINUX_ONLY = {"init", "desktop", "trust-browser", "untrust-browser", "nss-trust", "selftest", "run"}
@@ -1380,7 +1434,7 @@ def build_parser():
     p.add_argument("domain")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--tunnel", action="store_true")
-    g.add_argument("--decoy", action="store_true")
+    g.add_argument("--decoy", "--relay", dest="decoy", action="store_true")
     g.add_argument("--split", action="store_true")
     p.set_defaults(fn=cmd_block)
     p = sub.add_parser("unblock"); p.add_argument("domain"); p.set_defaults(fn=cmd_unblock)
@@ -1397,6 +1451,9 @@ def build_parser():
     p = sub.add_parser("doctor"); p.set_defaults(fn=cmd_doctor)
     p = sub.add_parser("selftest"); p.set_defaults(fn=cmd_selftest)
     p = sub.add_parser("report"); p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("relay")
+    p.add_argument("--off", action="store_true"); p.add_argument("--repair", action="store_true")
+    p.set_defaults(fn=cmd_relay)
     p = sub.add_parser("autostart"); p.add_argument("rest", nargs="*"); p.set_defaults(fn=cmd_windows_only)
     p = sub.add_parser("run")
     p.add_argument("--ready", default=None)

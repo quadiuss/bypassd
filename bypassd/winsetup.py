@@ -159,6 +159,8 @@ def uninstall():
     from . import winlaunch
     winlaunch.turn_off()
     winlaunch.autostart_off(quiet=True)
+    from . import winrelay
+    winrelay.off(winlaunch.state_dir(), out=lambda *_: None)
     if path_remove(dest):
         print("Removed bypass from your PATH.")
     shutil.rmtree(start_menu_dir(), ignore_errors=True)
