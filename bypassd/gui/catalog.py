@@ -18,14 +18,14 @@ IS_WINDOWS = sys.platform == "win32"
 _WINDOWS = [
     ("steam", "Steam", winlaunch.find_steam, ["@steam"]),
     ("roblox", "Roblox", winlaunch.find_roblox, ["@roblox"]),
-    ("chrome", "Google Chrome", lambda: winlaunch.locate("chrome"), None),
-    ("msedge", "Microsoft Edge", lambda: winlaunch.locate("msedge"), None),
+    ("chrome", "Chrome", lambda: winlaunch.locate("chrome"), None),
+    ("msedge", "Edge", lambda: winlaunch.locate("msedge"), None),
     ("firefox", "Firefox", lambda: winlaunch.locate("firefox"), None),
     ("brave", "Brave", lambda: winlaunch.locate("brave"), None),
 ]
 _LINUX = [
     ("steam", "Steam", lambda: shutil.which("steam"), None),
-    ("chrome", "Google Chrome", lambda: shutil.which("google-chrome") or shutil.which("google-chrome-stable"), None),
+    ("chrome", "Chrome", lambda: shutil.which("google-chrome") or shutil.which("google-chrome-stable"), None),
     ("chromium", "Chromium", lambda: shutil.which("chromium") or shutil.which("chromium-browser"), None),
     ("firefox", "Firefox", lambda: shutil.which("firefox"), None),
     ("brave", "Brave", lambda: shutil.which("brave") or shutil.which("brave-browser"), None),

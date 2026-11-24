@@ -164,6 +164,8 @@ def explain(message, name):
                         "Tor fallback in Settings."}
     if low.startswith("could not start"):
         reason = message.split(":", 1)[1].strip() if ":" in message else ""
+        if "%1" in reason or "win32 application" in reason.lower():
+            reason = "it isn't a program this PC can run"   # Windows' own wording names "%1"
         return {"text": f"{name} couldn't be started" + (f" ({reason})." if reason else ".")
                         + " Check that the program file still exists and is a program."}
     if "did not exit within" in low:

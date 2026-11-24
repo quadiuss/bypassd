@@ -31,18 +31,36 @@ from a friend). Pass them around however you like: WhatsApp, Drive, USB.
 
 | System | File | Install |
 |---|---|---|
-| **Windows** | `bypass-windows.zip` (11 MB, Python included) | Unzip, double-click **Install.cmd**, open a new terminal |
-| **Linux** | `bypass-linux.pyz` (50 KB, one file) | `python3 bypass-linux.pyz install` |
+| **Windows** (recommended) | `Bypass-Setup-0.7.0.exe` (installer, Python included) | Double-click it. Then open **Bypass** from the Start menu |
+| **Windows** (portable) | `bypass-windows.zip` (11 MB, Python included) | Unzip; **Open Bypass.cmd** runs the app from the folder, **Install.cmd** installs it with the `bypass` command |
+| **Linux** | `bypass-linux.pyz` (130 KB, one file) | `python3 bypass-linux.pyz install` |
 
-Remove with `bypass uninstall` (settings are kept). Updating: install the newer
-file the same way.
+The Windows installer comes from CI (the `installer` artifact of the tests
+workflow) or from `release/windows/build-installer.ps1` on a Windows PC; see
+[docs/DESKTOP-APP.md](docs/DESKTOP-APP.md). Remove it in **Settings > Apps >
+Installed apps > Bypass**; the zip version with `bypass uninstall`. Your
+settings are kept unless you choose otherwise. Updating: install the newer
+version over the old one.
 
 On Windows: no administrator rights, no Python, no driver. Optional: `tor.exe`
-for `--tor`. If SmartScreen warns about Install.cmd, choose More info > Run
-anyway; the bundled `python.exe` is the official one, signed by the Python
-Software Foundation.
+for Tor fallback. **The installer is not code-signed**, so SmartScreen shows
+"Windows protected your PC": choose More info > Run anyway. The bundled
+`python.exe` is the official one, signed by the Python Software Foundation.
 
 ## Windows
+
+**The Bypass app** (Start menu > Bypass) is the easy way: choose an app (Steam,
+Roblox, Chrome, Edge, Firefox, Brave, or any program with Browse), press
+**Start**, and Bypass shows whether it is really connected (from what its proxy
+actually did, not just because the program started). Press **Stop** to close the
+app and undo everything. A first-run check, Diagnostics (with a connection test,
+a "Restore Windows proxy settings" button and a shareable report) and Settings
+(Tor fallback, Steam at sign-in, the Ubisoft relay, theme) are in the same
+window. When an app needs the Windows proxy setting, which affects other apps
+too, Bypass asks first. How it is built: [docs/DESKTOP-APP.md](docs/DESKTOP-APP.md).
+
+The `bypass` command does the same from a terminal (choose "Add the bypass
+command" in the installer, or use the zip's Install.cmd):
 
 ```powershell
 bypass roblox          # Roblox (through Bloxstrap if you have it)
@@ -55,7 +73,8 @@ bypass report          # zip of logs and settings to share (personal data remove
 bypass block dmx.upc.ubisoft.com --relay   # Ubisoft Connect: see USAGE.md
 ```
 
-The Start menu gets a **bypass** folder with the same shortcuts.
+With the zip's Install.cmd, the Start menu gets a **bypass** folder with the
+app and these shortcuts. `bypass app` opens the app from a terminal.
 
 Windows has no per-program network namespace, so `bypass` runs the same proxy
 on 127.0.0.1 and points the program at it:
@@ -128,13 +147,14 @@ On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs i
 ## Docs
 
 - [USAGE.md](USAGE.md): everyday use, adding sites and apps, troubleshooting.
+- [docs/DESKTOP-APP.md](docs/DESKTOP-APP.md): the Windows app and installer: design, building a release, what is tested.
 - [bypassd/README.md](bypassd/README.md): technical reference and config.
 - [bypassd/COVERAGE.md](bypassd/COVERAGE.md): which clients and runtimes are covered.
 
 ## Tests
 
 ```bash
-python3 -m pytest tests                       # unit + CLI tests, no network
+python3 -m pytest tests                       # unit, CLI and app tests, no network
 BYPASSD_INTEGRATION=1 python3 -m pytest tests # also live tests (needs pasta, nft, network)
 ```
 

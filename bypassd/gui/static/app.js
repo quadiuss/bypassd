@@ -146,7 +146,7 @@ function sessionCard(s) {
       stopping ? h("span", { class: "spinner" }) : h("span", { html: ICONS.stop, class: "ico" }), stopping ? "Stopping…" : "Stop"));
   } else {
     if (s.problem && s.problem.action === "restart") {
-      buttons.push(h("button", { class: "btn primary", onclick: () => startApp({ app_id: s.app_id, path: s.path, args: (s.args || []).join(" ") }, { restart: true }) },
+      buttons.push(h("button", { class: "btn primary", onclick: () => startApp(sessionApp(s), { restart: true }) },
         s.problem.action_label));
     }
     buttons.push(h("button", { class: "btn", onclick: () => act("dismiss", { id: s.id }) }, "Dismiss"));
@@ -177,6 +177,14 @@ function sessionCard(s) {
       ...buttons),
     h("p", { class: "detail" }, st.detail),
     details);
+}
+
+// The app a finished session ran, as a launcher selection (to start it again).
+function sessionApp(s) {
+  const args = (s.args || []).map((a) => (/\s/.test(a) ? '"' + a + '"' : a)).join(" ");
+  const known = s.app_id && S.apps.find((a) => a.id === s.app_id);
+  if (known) return { ...known, args };
+  return { id: "custom", name: s.name, path: s.path, args };
 }
 
 function renderSessions() {
@@ -217,7 +225,7 @@ function renderLauncher() {
       onclick: () => selectApp({ ...a }) },
       monogram(a.id, a.name),
       h("span", { class: "grow" }, h("div", { class: "name ellipsis" }, a.name),
-        h("div", { class: "cap" }, runningKey(a) ? "Running" : a.scope === "system" ? "Uses Windows proxy" : "Only this app"))));
+        h("div", { class: "cap" }, runningKey(a) ? "Running" : a.scope === "system" ? "Windows proxy" : "Only this app"))));
     tiles.push(h("button", { class: "tile", disabled: ui.browsing, onclick: browse },
       monogram("browse"), h("span", { class: "grow" }, h("div", { class: "name" }, ui.browsing ? "Choosing…" : "Browse…"),
         h("div", { class: "cap" }, "Any other app"))));
@@ -546,10 +554,15 @@ function renderSetup() {
 }
 
 // ------------------------------------------------------------------ frame
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 function applyTheme(t) {
   if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
   else document.documentElement.removeAttribute("data-theme");
+  // The app window's title bar takes this colour, so it matches the page in both themes.
+  const dark = t === "dark" || (t !== "light" && darkQuery.matches);
+  $("theme-color").setAttribute("content", dark ? "#1f1f1f" : "#f3f3f3");
 }
+darkQuery.addEventListener("change", () => S && applyTheme(S.prefs.theme));
 
 function show(view) {
   ui.view = view;

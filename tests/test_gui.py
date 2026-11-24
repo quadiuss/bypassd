@@ -434,3 +434,23 @@ def test_window_close_detection(tmp_path):
     a.last_poll = 101.0                                # a reload: asked again after the goodbye
     assert not a.window_closed(now=104)
     assert a.window_closed(now=192)                    # silent for 90 s: gone
+
+
+def test_app_creates_a_missing_config(tmp_path):
+    a = App(str(tmp_path / "s"), str(tmp_path / "new" / "config.json"), str(tmp_path / "g.json"))
+    assert os.path.exists(tmp_path / "new" / "config.json")
+    assert a.state()["version"]
+
+
+def test_a_program_that_fails_is_not_remembered(server, tmp_path):
+    a, port, token, _ = server
+    bad = tmp_path / ("bad.exe" if IS_WINDOWS else "bad")
+    bad.write_text("this is not a program")
+    bad.chmod(0o755)
+    sid = json.loads(_req(port, "/api/start", token=token, body={"path": str(bad)})[1])["session"]
+
+    def state():
+        return json.loads(_req(port, "/api/state", token=token)[1])
+    s = wait_for(lambda: next((x for x in state()["sessions"] if x["id"] == sid and x["phase"] == "done"), None))
+    assert s["state"]["level"] == "failed" and "couldn't be started" in s["state"]["detail"]
+    assert state()["recent"] == []

@@ -30,7 +30,7 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
-EVERYTHING = {"id": "everything", "name": "All apps (Windows proxy)", "path": None,
+EVERYTHING = {"id": "everything", "name": "All apps", "path": None,
               "key": "@everything", "scope": "system",
               "scope_text": "Turns Bypass on for every app that follows the Windows proxy setting, "
                             "including apps you start yourself (for example Ubisoft Connect). It stays "
@@ -77,8 +77,10 @@ class Job:
 
 class App:
     def __init__(self, sd, cfg_path, prefs_path, reg=None, extra_flags=None):
-        self.sd, self.cfg_path, self.reg = sd, cfg_path, reg
+        from .. import cli
+        self.sd, self.reg = sd, reg
         os.makedirs(sd, exist_ok=True)
+        self.cfg_path = cli.ensure_config(cfg_path)      # created with the defaults if missing
         self.prefs = Prefs(prefs_path)
         self.manager = Manager(sd)
         self.manager.after_force = self._after_force
@@ -86,6 +88,7 @@ class App:
         self.jobs = {k: Job() for k in ("checks", "test", "report", "relay", "browse")}
         self.reports = set()
         self._catalog, self._catalog_at = [], 0
+        self._pending_recent = {}
         self.quit_event = threading.Event()
         self.window = None
         self.url = None
@@ -107,18 +110,36 @@ class App:
 
     # ------------------------------------------------------------------ state
 
-    def state(self):
-        self.last_poll = time.time()
-        p = self.prefs.data
-        relay = None
-        if IS_WINDOWS:
+    _relay, _relay_at = None, 0
+
+    def relay_state(self):
+        """Relay sites and whether Windows trusts the certificate (certutil: cached 30 s)."""
+        if not IS_WINDOWS:
+            return None
+        job = self.jobs["relay"]
+        if self._relay is None or (not job.running and (time.time() - self._relay_at > 30
+                                                        or (job.finished or 0) > self._relay_at)):
             from .. import winrelay
             from ..policy import load_config
             sites = winrelay.relay_domains(load_config(self.cfg_path))
-            relay = {"sites": sites, "status": winrelay.status(self.sd, domains=sites) if sites else "off"}
+            self._relay = {"sites": sites,
+                           "status": winrelay.status(self.sd, domains=sites) if sites else "off"}
+            self._relay_at = time.time()
+        return self._relay
+
+    def state(self):
+        self.last_poll = time.time()
+        p = self.prefs.data
+        sessions = self.manager.list()
+        for d in sessions:
+            entry = self._pending_recent.get(d["id"])
+            if entry and (d["phase"] == "running" or d.get("state", {}).get("level") == "stopped"):
+                self.prefs.add_recent(entry)
+            if entry and d["phase"] in ("running", "done"):
+                self._pending_recent.pop(d["id"], None)
         return {
             "version": __version__, "platform": "windows" if IS_WINDOWS else sys.platform,
-            "sessions": self.manager.list(),
+            "sessions": sessions,
             "apps": self.catalog(),
             "recent": p["recent"],
             "prefs": {k: p[k] for k in ("theme", "remember_recent", "tor", "first_run_done")},
@@ -128,7 +149,7 @@ class App:
             "steam_autostart": (winlaunch.autostart_status(self.sd, self.reg) != "off")
             if (IS_WINDOWS or self.reg is not None) and any(a["id"] == "steam" for a in self.catalog())
             else None,
-            "relay": relay,
+            "relay": self.relay_state(),
             "jobs": {k: j.to_dict() for k, j in self.jobs.items()},
             "activity": list(self.manager.activity)[-60:],
             "windowed": self.window is not None,
@@ -183,8 +204,9 @@ class App:
         except ValueError as e:
             return {"error": str(e)}
         if not spec.get("hold"):
-            self.prefs.add_recent({"name": spec["name"], "app_id": spec.get("app_id"),
-                                   "path": spec.get("path"), "args": b.get("args") or ""})
+            # Remembered once the program has really started (not a file that isn't a program).
+            self._pending_recent[s.id] = {"name": spec["name"], "app_id": spec.get("app_id"),
+                                          "path": spec.get("path"), "args": b.get("args") or ""}
         return {"session": s.id}
 
     def do_stop(self, b):
@@ -406,7 +428,10 @@ def make_handler(app, token, host_ok):
                 if not self._allowed(True):
                     return self._send(403, {"error": "forbidden"})
                 if path == "/api/state":
-                    return self._send(200, app.state())
+                    try:
+                        return self._send(200, app.state())
+                    except Exception as e:  # noqa: BLE001 - the page shows it and keeps polling
+                        return self._send(500, {"error": f"{type(e).__name__}: {e}"})
                 if path == "/api/ping":
                     return self._send(200, {"ok": True, "pid": os.getpid()})
                 return self._send(404, {"error": "not found"})

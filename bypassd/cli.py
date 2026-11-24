@@ -80,9 +80,13 @@ def default_config(path):
     """Config to use: explicit path > $BYPASSD_CONFIG > user config (created on first use)."""
     if path:
         return path
-    p = user_config_path()
+    return ensure_config(user_config_path())
+
+
+def ensure_config(p):
+    """Create the config at `p` with the defaults if it does not exist yet."""
     if not os.path.exists(p):
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         base = load_defaults()
         base.setdefault("apps", winlaunch.default_apps() if IS_WINDOWS else copy.deepcopy(DEFAULT_APPS))
         save_config(p, base)

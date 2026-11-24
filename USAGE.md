@@ -120,7 +120,26 @@ bypass remove-app myapp
 
 ## On Windows
 
-The same commands, with a few differences (see README.md, "Windows"):
+**Use the Bypass app** (Start menu > Bypass, after running the installer):
+
+1. Choose an app (or **Browse…** for any program) and press **Start**.
+2. The card above shows how it is connecting: *Checking connection* until the app makes its
+   first connection, then *Connected*, *Using an alternative connection* (blocked sites go
+   through the split, relay or Tor) or *Connection problems*. **Technical details** shows the
+   method counts and the live log.
+3. Press **Stop** when you are done: Bypass asks the app to close (Steam as Steam > Exit) and
+   puts back anything it changed.
+
+Each app card says whether only that app is affected or whether the **Windows proxy setting**
+is used (Steam, Roblox, Firefox, "All apps"): then other apps that follow that setting go
+through Bypass too while it runs, and Bypass asks you before the first time. If a session was
+killed and left the setting changed, the home screen and Diagnostics offer **Restore Windows
+proxy settings**. Closing the Bypass window stops its apps (it warns you first).
+
+Diagnostics has a connection test (Steam, Roblox and an ordinary site through Bypass's own
+engine), the setup checks, the activity log and **Create report** (saved in Downloads).
+
+The `bypass` command does the same from a terminal, with a few differences (see README.md, "Windows"):
 `bypass roblox`, `bypass steam`, `bypass chrome`, `bypass on` / `bypass off`.
 Settings are in `%APPDATA%\bypassd\config.json`, logs in
 `%LOCALAPPDATA%\bypassd\runs`. The browser certificate commands and
