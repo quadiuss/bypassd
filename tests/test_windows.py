@@ -643,3 +643,24 @@ def test_refused_run_leaves_no_run_folder(tmp_path, monkeypatch):
         winlaunch.run([r"C:\Steam\steam.exe"], {"rules": []}, sd=str(tmp_path), reg=FakeReg(USER_SETTING))
     assert "bypass --restart steam" in str(e.value)
     assert os.listdir(tmp_path / "runs") == []
+
+
+def test_runs_are_pruned_but_live_and_recent_ones_kept(tmp_path):
+    import time as _t
+    runs = tmp_path / "runs"
+    old = _t.time() - 3 * 86400
+    for i in range(20):
+        d = runs / f"2026110{i:02d}-old"
+        d.mkdir(parents=True)
+        (d / "proxy.log").write_text("x")
+        os.utime(d / "proxy.log", (old + i, old + i))
+        os.utime(d, (old + i, old + i))
+    live = runs / "20261101-live"
+    live.mkdir()
+    (live / ".active").write_text("")
+    for f in (live / ".active", live):
+        os.utime(f, (old - 10, old - 10))
+    winlaunch._runs(str(tmp_path), keep=15)
+    left = sorted(os.listdir(runs))
+    assert "20261101-live" in left                      # still going: kept
+    assert len(left) == 16                              # 15 newest + the live one

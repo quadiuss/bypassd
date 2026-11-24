@@ -188,10 +188,19 @@ def resolve_cmd(cmd):
     return cmd
 
 
-def capture_mode(exe_path, force_system=False):
+def app_key(exe_path):
+    """Image name used for the tables above. Browsers save the Roblox installer under names
+    such as RobloxPlayerInstaller-YDCWTRKHPV.exe or RobloxPlayerInstaller (1).exe."""
     exe = ntpath.basename(exe_path).lower()
     if not exe.endswith(".exe"):
         exe += ".exe"
+    if exe.startswith("robloxplayerinstaller"):
+        return "robloxplayerinstaller.exe"
+    return exe
+
+
+def capture_mode(exe_path, force_system=False):
+    exe = app_key(exe_path)
     if force_system:
         return "system"
     if exe in CHROMIUM:
@@ -573,9 +582,30 @@ def start_tor(run_dir):
 
 # ---------------------------------------------------------------------------- run
 
+class _Tee:
+    """-v shows the log live and still keeps it in the run folder (for `bypass report`)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, text):
+        for s in self.streams:
+            try:
+                s.write(text)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def flush(self):
+        for s in self.streams:
+            try:
+                s.flush()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def _log_to(path, verbose):
     fh = open(path, "a", buffering=1, encoding="utf-8")
-    proxymod.set_log_stream(None if verbose else fh)
+    proxymod.set_log_stream(_Tee(fh, sys.stderr) if verbose and sys.stderr else fh)
     return fh
 
 
@@ -587,6 +617,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     sd = sd or state_dir()
     os.makedirs(sd, exist_ok=True)
     run_dir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=_runs(sd))
+    open(os.path.join(run_dir, ".active"), "w").close()
     if info is not None:
         info["run_dir"] = run_dir
     log_path = os.path.join(run_dir, "proxy.log")
@@ -600,6 +631,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
 
     eff = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(cfg)}
     eff["decoy_names"] = []          # the local-relay fallback needs a trusted CA; not used here
+    eff["relay"] = False
     tor_proc = None
     if tor:
         tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
@@ -691,7 +723,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         while child.poll() is None:
             time.sleep(0.5)
         rc = child.returncode
-        images = WATCH.get(ntpath.basename(cmd[0]).lower())
+        images = WATCH.get(app_key(cmd[0]))
         if images:
             # The launcher handed over to the real program: stay up while it runs.
             wait_handoff(images)
@@ -716,6 +748,10 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             tor_proc.kill()
         proxymod.set_log_stream(None)
         logfh.close()
+        try:
+            os.unlink(os.path.join(run_dir, ".active"))
+        except OSError:
+            pass
     if rc not in (0, 130):
         print(f"bypass: details in {log_path}", file=sys.stderr)
     return rc
@@ -864,9 +900,38 @@ def doctor(cfg_path):
     return 0 if ok else 1
 
 
-def _runs(sd):
+def _run_age(path):
+    """Seconds since anything in a run folder last changed (the folder's own time does not
+    change when a log inside it grows)."""
+    newest = os.path.getmtime(path)
+    for f in os.listdir(path):
+        try:
+            newest = max(newest, os.path.getmtime(os.path.join(path, f)))
+        except OSError:
+            pass
+    return time.time() - newest
+
+
+def _runs(sd, keep=15):
+    """The runs folder; older runs beyond the last `keep` are removed. A run that is still
+    going (an `.active` marker, as on Linux) or changed in the last day is never removed."""
     d = os.path.join(sd, "runs")
     os.makedirs(d, exist_ok=True)
+    entries = []
+    for x in os.listdir(d):
+        try:
+            entries.append((os.path.getmtime(os.path.join(d, x)), os.path.join(d, x)))
+        except OSError:
+            pass                        # removed by another run meanwhile
+    entries.sort()
+    for _, x in entries[:-keep] if len(entries) > keep else []:
+        try:
+            age = _run_age(x)
+            if age < 86400 or (os.path.exists(os.path.join(x, ".active")) and age < 7 * 86400):
+                continue                # a marker older than a week was left by a crash
+        except OSError:
+            continue
+        shutil.rmtree(x, ignore_errors=True)
     return d
 
 

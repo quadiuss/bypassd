@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 
 from . import hostdial, netid
-from .probe import SPLIT_STRATEGIES, Cache, direct_status, http_ok, http_ok_socks, v4_addresses, verified_http
+from .probe import SPLIT_STRATEGIES, Cache, direct_status, http_ok, http_ok_socks, relay_ok, v4_addresses, verified_http
 
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
@@ -73,8 +73,17 @@ def _path_open(ip, host, path, strategy):
     return verified_http(ip, host, path, strategy, any_status=True)
 
 
+def decoy_candidates(cfg):
+    """Names the relay may ask for instead of the real one; None = no name at all (some
+    networks intercept by name in any letter case but let a nameless handshake through)."""
+    names = list(cfg.get("decoy_names") or [])
+    if cfg.get("relay") is False or not names:      # an empty list has always meant "no relay"
+        return []
+    return [*names, None]
+
+
 class Policy:
-    def __init__(self, cfg, cache_path, probe=http_ok, addresses=v4_addresses,
+    def __init__(self, cfg, cache_path, probe=relay_ok, addresses=v4_addresses,
                  direct_probe=direct_status, socks_probe=http_ok_socks, split_probe=_path_open):
         self.cfg = cfg
         self.cache = Cache(cache_path, ttl=cfg["verdict_ttl"])
@@ -141,7 +150,7 @@ class Policy:
                                     via=strategy)
         # 3. A local relay with a harmless SNI (our certificate; apps must trust the local CA).
         for ip in self.addresses(host, dst_ip):
-            for name in self.cfg["decoy_names"]:
+            for name in decoy_candidates(self.cfg):
                 if self.probe(ip, port, name, host, path):
                     return Decision("decoy", ip, name, "blocked; decoy accepted")
         # 4. Tunnel tiers: a local desync SOCKS5 (optional), then Tor.
@@ -163,7 +172,7 @@ class Policy:
             return Decision("passthrough", reason="rule")
         if mode == "decoy":
             for ip in self.addresses(host, dst_ip):
-                for name in self.cfg["decoy_names"]:
+                for name in decoy_candidates(self.cfg):
                     if self.probe(ip, 443, name, host, self.cfg["probe_path"]):
                         return Decision("decoy", ip, name, "rule")
             return Decision("unreachable", reason="rule=decoy but no decoy candidate works")
@@ -276,7 +285,7 @@ class Policy:
     def fallback(self, host, ip, port=443):
         """No direct or split method worked: try the local relay (decoy) and tunnel tiers."""
         for cand in self.addresses(host, ip):
-            for name in self.cfg["decoy_names"]:
+            for name in decoy_candidates(self.cfg):
                 if self.probe(cand, port, name, host, self.cfg["probe_path"]):
                     return Decision("decoy", cand, name, "blocked; decoy accepted")
         for name, socks in tiers(self.cfg):

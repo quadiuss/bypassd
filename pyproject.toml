@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bypassd"
-version = "0.6.0"
+version = "0.6.1"
 description = "Run any program so that SNI-filtered sites work for it, without a VPN (Linux: rootless network namespace; Windows: local proxy) with a per-site TLS split"
 readme = "USAGE.md"
 requires-python = ">=3.10"

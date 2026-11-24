@@ -39,6 +39,17 @@ def init_ca(ca_dir, constrained_domains):
     return crt, key
 
 
+def _expires_soon(crt, margin=86400):
+    """True if the certificate file ends within `margin` seconds (or cannot be read)."""
+    import ssl
+    import time
+    try:
+        not_after = ssl._ssl._test_decode_cert(crt)["notAfter"]
+        return ssl.cert_time_to_seconds(not_after) - time.time() < margin
+    except (OSError, ValueError, KeyError, AttributeError):
+        return True
+
+
 class LeafIssuer:
     def __init__(self, ca_crt, ca_key, leaf_dir):
         self.ca_crt, self.ca_key, self.leaf_dir = ca_crt, ca_key, leaf_dir
@@ -52,13 +63,16 @@ class LeafIssuer:
         with _lock:
             if host in self._cache:
                 return self._cache[host]
-            crt = os.path.join(self.leaf_dir, host + ".crt")
-            key = os.path.join(self.leaf_dir, host + ".key")
-            if not (os.path.exists(crt) and os.path.exists(key)):
+            # ".v2": leaves since 0.6.1 carry key identifiers (strict clients, e.g. Python
+            # 3.13+, refuse a leaf without an Authority Key Identifier); older ones are re-issued.
+            crt = os.path.join(self.leaf_dir, host + ".v2.crt")
+            key = os.path.join(self.leaf_dir, host + ".v2.key")
+            if not (os.path.exists(crt) and os.path.exists(key)) or _expires_soon(crt):
                 tmp = os.path.join(self.leaf_dir, f".tmp-{host}-{os.getpid()}")
                 ext = tmp + ".ext"
                 with open(ext, "w") as fh:
                     fh.write(f"subjectAltName=DNS:{host}\nbasicConstraints=CA:FALSE\n"
+                             "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
                              "keyUsage=digitalSignature,keyEncipherment\n"
                              "extendedKeyUsage=serverAuth\n")
                 _run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", tmp + ".key",

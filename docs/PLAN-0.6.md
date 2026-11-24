@@ -321,3 +321,42 @@ Implemented:
 - The connection list shows what a real campus report will show: system services
   (svchost, StartMenuExperienceHost, lsass) connect around the proxy. A student report is
   still needed for games and anti-cheat services.
+
+## 7. First campus Windows report (2026-11-24, three `bypass report` zips)
+
+Windows 11 26200, x64, Defender, **Memory Integrity on**, Geph5 (a VPN client) installed.
+
+- **Steam works** through `bypass on` (store, community, CM servers: all `split (known head8)`).
+- **Ubisoft Connect goes through the proxy**, including DMX (`dmx.upc.ubisoft.com:443 -> split
+  (rule)`): gate question 3 answered, yes. It fails because **IISc now intercepts DMX's TLS**:
+  the app receives a forged certificate (subject copied from Ubisoft, issuer
+  `CN=login.iisc.ac.in, O=IISc`) and refuses it (`0x800B0109 CERT_E_UNTRUSTEDROOT`,
+  launcher_log "Demux connection is not set up"). Trackmania needs DMX, so it does not start.
+  - Measured from campus: any SNI naming Ubisoft, **in any letter case**, gets the forged
+    certificate (the case trick no longer works for `*.ubi.com`/`*.ubisoft.com`; it still works
+    for Steam). The same IP asked with **no SNI** or a decoy SNI, **in TLS 1.2**, returns the real
+    certificate (Sectigo, valid for `dmx.upc.ubisoft.com`). Python's nameless TLS 1.3 is cut.
+  - Ubisoft Connect validates with Windows CryptoAPI (the error is a CryptoAPI code), so it
+    should accept a relay whose CA is in the user's Root store: **the Phase 3 gate is met**, with
+    the relay asking with no name, not an upper-case name.
+- **Roblox installer**: `SslConnectFail` on `clientsettingscdn.roblox.com`; at least one of its
+  connections went direct. Browsers save it as `RobloxPlayerInstaller-XXXX.exe`, which bypass did
+  not recognise. The proxy log of that run was empty because of `-v` (fixed in 0.6.1).
+- **qBittorrent** connects around the proxy (trackers on 443) and its peer traffic is not TLS:
+  BitTorrent is blocked by protocol, not by name. Out of scope for splits and the relay.
+- `g.live.com` (Microsoft) is unreachable by every method; not needed by the games tested.
+
+Fixed in 0.6.1 from this report:
+- `-v` keeps the proxy log in the run folder too (the report had empty logs).
+- The relay **verified nothing upstream** (`CERT_NONE`): with a network that forges
+  certificates, a forgery would have been passed to the app as trusted. It now checks the
+  public roots and the real name, and its probe does the same with a handshake only (DMX is not
+  HTTP). Relay candidates include "no name"; the relay's own connection is TLS 1.2.
+- Leaves now carry key identifiers (Python 3.13+ refused them).
+- Windows: stale `verdicts.json.*.tmp` files (30 on this PC) are removed and no longer left
+  behind; run folders are pruned to the last 15; installer names with a browser suffix are
+  recognised.
+
+Next (Phase 3 on Windows): a pure-Python CA and leaf issuer (the Windows bundle has no
+`openssl`), name-constrained to the relay hosts, installed with `certutil -user -addstore Root`,
+and the relay enabled per rule (`bypass block dmx.upc.ubisoft.com --decoy`).

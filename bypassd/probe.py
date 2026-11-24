@@ -154,6 +154,58 @@ def verify_context():
         return _VERIFY_CTX
 
 
+_RELAY_CTX = None
+
+
+def relay_context():
+    """Verifies the chain against the public roots but not the name: the relay asks with a
+    decoy name (or none) and checks the certificate against the real one itself."""
+    global _RELAY_CTX
+    with _VERIFY_LOCK:
+        if _RELAY_CTX is None:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            # Measured at IISc (2026-11-24): a nameless TLS 1.3 handshake from Python to Ubisoft's
+            # DMX is cut, the same handshake in TLS 1.2 gets the real certificate.
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            _RELAY_CTX = ctx
+        return _RELAY_CTX
+
+
+def cert_matches(cert, host):
+    """Is `cert` (SSLSocket.getpeercert()) valid for `host`? DNS SANs, one-label wildcards."""
+    host = host.lower().rstrip(".")
+    names = [v.lower() for k, v in (cert or {}).get("subjectAltName", ()) if k == "DNS"]
+    for n in names:
+        if n == host:
+            return True
+        if n.startswith("*.") and "." in host and host.split(".", 1)[1] == n[2:] and n.count(".") >= 2:
+            return True
+    return False
+
+
+def relay_ok(ip, port, sni, host, path=None, timeout=5, mark=1):
+    """Does `ip` answer a handshake that asks for `sni` (None: no name) with a certificate the
+    public roots accept and that is valid for the real `host`? (A network that intercepts would
+    present its own certificate: refused.)"""
+    raw = _mark(socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM), mark)
+    raw.settimeout(timeout)
+    try:
+        raw.connect((ip, port))
+        s = relay_context().wrap_socket(raw, server_hostname=sni or None)
+        ok = cert_matches(s.getpeercert(), host)
+        s.close()
+        return ok
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
 def verified_tls(ip, host, strategy="plain", timeout=6, port=443):
     """Does a TLS handshake to `host` at `ip`, ClientHello sent per `strategy`, complete with a
     certificate the public roots accept? True / "intercepted" / False (reset, EOF, timeout).
@@ -320,6 +372,17 @@ class Cache:
                 self.data = json.load(fh)
         except (OSError, ValueError):
             self.data = {}
+        self._clean_stale_tmp()
+
+    def _clean_stale_tmp(self, age=3600):
+        """Temp files of saves that were cut short (a killed run) are removed after an hour."""
+        import glob
+        for f in glob.glob(glob.escape(self.path) + ".*.tmp"):
+            try:
+                if time.time() - os.path.getmtime(f) > age:
+                    os.unlink(f)
+            except OSError:
+                pass
 
     def get(self, key):
         with self.lock:
@@ -347,18 +410,23 @@ class Cache:
         text = json.dumps(dict(self.data))
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp, "w") as fh:
-            fh.write(text)
-        for attempt in range(5):
-            try:
-                os.replace(tmp, self.path)
-                return
-            except PermissionError:      # Windows: another process has the file open briefly
-                time.sleep(0.05 * (attempt + 1))
         try:
-            os.unlink(tmp)
+            with open(tmp, "w") as fh:
+                fh.write(text)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.path)
+                    return
+                except PermissionError:  # Windows: another process has the file open briefly
+                    time.sleep(0.05 * (attempt + 1))
         except OSError:
-            pass
+            pass                         # a verdict not saved is relearned; never break a flow
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 def direct_status(ip, port, host, timeout=6, mark=1):

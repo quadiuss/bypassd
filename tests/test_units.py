@@ -423,3 +423,78 @@ def test_cache_survives_concurrent_writers(tmp_path):
         t.join()
     assert not errors
     assert len(Cache(str(tmp_path / "v.json")).data) == 2400
+
+
+# ---------------------------------------------------------------- relay checks the real certificate (0.6.1)
+
+def test_cert_matches_names_and_wildcards():
+    from bypassd.probe import cert_matches
+    cert = {"subjectAltName": (("DNS", "dmx.upc.ubisoft.com"), ("DNS", "*.ubi.com"))}
+    assert cert_matches(cert, "DMX.UPC.UBISOFT.COM.")
+    assert cert_matches(cert, "static3.ubi.com")
+    assert not cert_matches(cert, "a.b.ubi.com")          # a wildcard covers one label only
+    assert not cert_matches(cert, "ubi.com")
+    assert not cert_matches(cert, "login.iisc.ac.in")
+    assert not cert_matches({}, "dmx.upc.ubisoft.com")
+
+
+def test_relay_ok_checks_chain_and_real_name(monkeypatch):
+    from bypassd import probe
+    d = tempfile.mkdtemp()
+    ca, cakey = init_ca(os.path.join(d, "ca"), ["test"])
+    leaf, leafkey = LeafIssuer(ca, cakey, os.path.join(d, "leaves")).leaf("site.test")
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(leaf, leafkey)
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(8)
+
+    def loop():
+        while True:
+            try:
+                raw, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                sctx.wrap_socket(raw, server_side=True).close()
+            except (OSError, ssl.SSLError):
+                raw.close()
+    threading.Thread(target=loop, daemon=True).start()
+    port = srv.getsockname()[1]
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    monkeypatch.setattr(probe, "_RELAY_CTX", ctx)
+    try:
+        assert probe.relay_ok("127.0.0.1", port, None, "site.test", timeout=3, mark=0)        # no name sent
+        assert probe.relay_ok("127.0.0.1", port, "decoy.one", "site.test", timeout=3, mark=0)
+        assert not probe.relay_ok("127.0.0.1", port, None, "other.test", timeout=3, mark=0)   # wrong cert
+        plain = ssl.create_default_context()                  # public roots only: chain refused
+        plain.check_hostname = False
+        monkeypatch.setattr(probe, "_RELAY_CTX", plain)
+        assert not probe.relay_ok("127.0.0.1", port, None, "site.test", timeout=3, mark=0)
+    finally:
+        srv.close()
+
+
+def test_decoy_candidates_include_no_name_unless_relay_is_off():
+    from bypassd.policy import decoy_candidates
+    assert decoy_candidates({"decoy_names": ["a.example"]}) == ["a.example", None]
+    assert decoy_candidates({"decoy_names": ["a.example"], "relay": False}) == []
+    assert decoy_candidates({"decoy_names": []}) == []          # empty list: relay off, as before
+
+
+def test_expired_leaf_is_reissued():
+    from bypassd import ca as camod
+    d = tempfile.mkdtemp()
+    crt, key = init_ca(os.path.join(d, "ca"), ["test"])
+    iss = LeafIssuer(crt, key, os.path.join(d, "leaves"))
+    first, _ = iss.leaf("a.test")
+    assert not camod._expires_soon(first)
+    assert camod._expires_soon(first, margin=40 * 86400)     # issued for 30 days
+    before = open(first).read()
+    iss._cache.clear()
+    orig = camod._expires_soon
+    camod._expires_soon = lambda c, margin=86400: True
+    try:
+        again, _ = iss.leaf("a.test")
+    finally:
+        camod._expires_soon = orig
+    assert open(again).read() != before

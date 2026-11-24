@@ -20,7 +20,7 @@ from . import sni as sniparse
 from .ca import LeafIssuer
 from .policy import Decision, Policy, load_config, match_rule
 from .race import DEFAULT_PLAN, race
-from .probe import SPLIT_STRATEGIES, _mark
+from .probe import SPLIT_STRATEGIES, _mark, cert_matches, relay_context
 from .socks5 import connect as socks_connect
 
 SO_ORIGINAL_DST = 80          # SOL_IP
@@ -397,10 +397,20 @@ class Proxy:
         log(f"{host}: local TLS up; dialing {edge_ip}")
 
         up_raw = dial(edge_ip, port)
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        up = ctx.wrap_socket(up_raw, server_hostname=decoy_sni)
+        # The app can no longer see the server's certificate, so the relay checks it: the
+        # public roots, and the REAL name (the network may forge certificates, as IISc does).
+        try:
+            up = relay_context().wrap_socket(up_raw, server_hostname=decoy_sni or None)
+            good = cert_matches(up.getpeercert(), host)
+        except (OSError, ssl.SSLError) as e:
+            log(f"{host}: relay refused: upstream TLS failed ({type(e).__name__}: {e})")
+            up_raw.close()
+            return
+        if not good:
+            log(f"{host}: relay refused: the upstream certificate is not valid for {host} "
+                "(the network may be intercepting)")
+            up.close()
+            return
         # Application data that arrived in the same packet as the client's Finished is
         # already buffered in the TLS engine. Drain it now, or it is never forwarded.
         while True:
