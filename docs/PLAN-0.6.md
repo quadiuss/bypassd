@@ -377,6 +377,10 @@ and the relay enabled per rule (`bypass block dmx.upc.ubisoft.com --decoy`).
   verified Sectigo certificate).
 - CI checks that Windows accepts the DMX leaf and refuses a `www.google.com` leaf from the same
   CA, and runs Windows' curl (Schannel) through the relay to the real DMX.
-- Open: whether Ubisoft Connect checks revocation strictly (the leaf has no CRL/OCSP; CI
-  records curl's result with revocation checks on), and whether it pins certificates beyond
-  Windows' trust. The campus test answers both: Trackmania starts, or launcher_log.txt says why.
+- Revocation: Schannel refuses a leaf without revocation information (curl exit 35). The relay
+  CA now signs an empty CRL; each leaf names `http://127.0.0.1:<port>/bypass-relay.crl` (port
+  fixed per CA), served by every bypass run that uses the relay. `file:///` distribution points
+  do not work (Windows: RevocationStatusUnknown, OfflineRevocation). CI: chain with revocation
+  online passes; Windows' curl with revocation checks on reaches the real DMX through the relay.
+- Open: whether Ubisoft Connect pins certificates beyond Windows' trust. The campus test
+  answers it: Trackmania starts, or launcher_log.txt says why.
