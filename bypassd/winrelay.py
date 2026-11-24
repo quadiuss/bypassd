@@ -135,12 +135,15 @@ def ensure(sd, domains, store=None, out=print):
             return "declined"        # never forget a CA that Windows still trusts
         _drop_files(sd)
         crt_path, key_path = init_ca(d, domains, cn=RELAY_CN, pure=True)
+        import secrets as _s
+        data = {"domains": domains, "crl_port": 20000 + _s.randbelow(20000)}  # below Windows'
+        _save(sd, data)                                                      # reserved ranges
         refresh_crl(sd, force=True)
         leaves = LeafIssuer(crt_path, key_path, os.path.join(sd, "leaves"))
         for x in domains:            # made now: a 2048-bit key takes a second or two in Python
             leaves.leaf(x)
         with open(crt) as fh:
-            data = {"domains": domains, "thumbprint": x509lite.thumbprint(fh.read())}
+            data["thumbprint"] = x509lite.thumbprint(fh.read())
         _save(sd, data)
     out("bypass: Windows will now ask whether to install a certificate from\n"
         f"        \"{RELAY_CN}\". It was made on this PC and can only vouch for:\n"
@@ -157,10 +160,17 @@ def crl_path(sd):
     return os.path.join(_paths(sd)[0], "bypass-relay.crl")
 
 
+def crl_port(sd):
+    """The local port the revocation list is served on (fixed per CA: it is inside the leaves)."""
+    data = _load(sd) or {}
+    return data.get("crl_port")
+
+
 def refresh_crl(sd, force=False, max_age=7 * 86400):
-    """Write the CA's (empty) revocation list where the leaves point (file:///...). Valid 30
-    days; renewed when older than a week, at the start of each run that uses the relay."""
-    import pathlib
+    """Write the CA's (empty) revocation list. Valid 30 days; renewed when older than a week,
+    at the start of each run that uses the relay. Leaves point to http://127.0.0.1:<port>/,
+    served by serve_crl while bypass runs (Windows does not read file:/// lists, and caches a
+    fetched list until it expires)."""
     import time
     d = _paths(sd)[0]
     path = crl_path(sd)
@@ -176,9 +186,58 @@ def refresh_crl(sd, force=False, max_age=7 * 86400):
     with open(path + ".tmp", "wb") as fh:
         fh.write(x509lite.make_crl(ca, key))
     os.replace(path + ".tmp", path)
-    with open(os.path.join(d, "crl.url"), "w") as fh:
-        fh.write(pathlib.Path(os.path.abspath(path)).as_uri())
+    port = crl_port(sd)
+    if port:
+        with open(os.path.join(d, "crl.url"), "w") as fh:
+            fh.write(f"http://127.0.0.1:{port}/bypass-relay.crl")
     return path
+
+
+class CrlServer:
+    """Serves the revocation list on 127.0.0.1:<port>. If another bypass run already serves
+    it (port taken), this one does nothing."""
+
+    def __init__(self, sd):
+        self.sd, self.sock = sd, None
+
+    def start(self):
+        import socket
+        import threading
+        port = crl_port(self.sd)
+        if not port:
+            return self
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", port))
+            s.listen(8)
+        except OSError:
+            s.close()
+            return self
+        self.sock = s
+        threading.Thread(target=self._loop, daemon=True).start()
+        return self
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                c.settimeout(5)
+                c.recv(4096)
+                with open(crl_path(self.sd), "rb") as fh:
+                    body = fh.read()
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\n"
+                          b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+            except OSError:
+                pass
+            finally:
+                c.close()
+
+    def stop(self):
+        if self.sock:
+            self.sock.close()
 
 
 def status(sd, store=None, domains=None):
@@ -191,3 +250,12 @@ def status(sd, store=None, domains=None):
     if not os.path.exists(os.path.join(_paths(sd)[0], "ca.key")):
         return "stale"
     return "ok" if (store or CertStore()).has(data["thumbprint"]) else "not trusted"
+
+
+if __name__ == "__main__":
+    # python -m bypassd.winrelay serve <state dir>: serve the revocation list (tests, CI)
+    if len(sys.argv) == 3 and sys.argv[1] == "serve":
+        import time
+        CrlServer(sys.argv[2]).start()
+        while True:
+            time.sleep(60)

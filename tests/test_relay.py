@@ -208,7 +208,16 @@ def test_relay_leaf_names_a_valid_revocation_list(tmp_path, monkeypatch):
     leaf = tmp_path / "leaves" / "dmx.upc.ubisoft.com.v2.crt"
     cdp = subprocess.run(["openssl", "x509", "-in", str(leaf), "-noout", "-ext", "crlDistributionPoints"],
                          capture_output=True, text=True).stdout
-    assert "URI:file:///" in cdp and "bypass-relay.crl" in cdp
+    port = winrelay.crl_port(sd)
+    assert f"URI:http://127.0.0.1:{port}/bypass-relay.crl" in cdp
+    srv = winrelay.CrlServer(sd).start()
+    try:
+        import urllib.request
+        got = urllib.request.urlopen(f"http://127.0.0.1:{port}/bypass-relay.crl", timeout=5).read()
+        assert got == open(winrelay.crl_path(sd), "rb").read()
+        assert winrelay.CrlServer(sd).start().sock is None          # second run: port taken, no-op
+    finally:
+        srv.stop()
     pem = tmp_path / "crl.pem"
     subprocess.run(["openssl", "crl", "-inform", "DER", "-in", winrelay.crl_path(sd), "-out", str(pem)], check=True)
     r = subprocess.run(["openssl", "verify", "-crl_check", "-CAfile", str(tmp_path / "ca" / "ca.crt"),

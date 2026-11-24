@@ -195,7 +195,11 @@ jobs:
           }
           $good = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt" 'NoCheck'
           $evil = Check "$env:RUNNER_TEMP\evil.crt" 'NoCheck'
-          $revok = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt" 'Online'   # the leaf names a file:/// CRL
+          $crl = Start-Process -PassThru -NoNewWindow python -ArgumentList '-m', 'bypassd.winrelay', 'serve', $sd
+          Start-Sleep 2
+          $revok = Check "$sd\leaves\dmx.upc.ubisoft.com.v2.crt" 'Online'   # CRL on http://127.0.0.1:<port>/
+          Stop-Process -Id $crl.Id -Force
+          certutil -urlcache bypass-relay delete | Out-Null   # the next check must fetch it from bypass itself
           if (-not $good) { Write-Output "Windows does not accept the relay leaf"; exit 1 }
           if ($evil) { Write-Output "Windows accepted a leaf outside the name constraints"; exit 1 }
           if (-not $revok) { Write-Output "Windows cannot check the relay leaf's revocation"; exit 1 }

@@ -630,6 +630,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         print("bypass: restored the Windows proxy setting left by an earlier run.", file=sys.stderr)
 
     eff = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(cfg)}
+    crl_server = None
     eff["decoy_names"] = []          # the automatic relay fallback is not used on Windows:
     eff["relay"] = False             # only sites added with `bypass block <site> --relay`,
     if IS_WINDOWS and cfg.get("rules") and any(r.get("mode") == "decoy" for r in cfg["rules"]):
@@ -639,6 +640,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             eff["relay"] = "rules"
             try:
                 winrelay.refresh_crl(sd)
+                crl_server = winrelay.CrlServer(sd).start()
             except OSError as e:
                 print(f"bypass: note: could not renew the relay's revocation list: {e}", file=sys.stderr)
         else:
@@ -760,6 +762,8 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             tor_proc.kill()
         proxymod.set_log_stream(None)
         logfh.close()
+        if crl_server is not None:
+            crl_server.stop()
         try:
             os.unlink(os.path.join(run_dir, ".active"))
         except OSError:
