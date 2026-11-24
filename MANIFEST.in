@@ -1,3 +1,4 @@
 include LICENSE README.md USAGE.md install.sh etc/bypassd.json release/PKGBUILD release/windows/install.ps1
+recursive-include bypassd/gui/static *
 recursive-include tests *.py *.sh *.js *.go *.rb *.java
 global-exclude __pycache__ *.pyc

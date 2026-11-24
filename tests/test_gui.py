@@ -1,0 +1,436 @@
+"""The desktop app (bypassd.gui): log-based status, error wording, sessions run as real bypass
+commands, the local API and its access checks, and the Stop path. Runs on any OS; the real
+connection used is a local test server (no internet)."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from bypassd import winlaunch  # noqa: E402
+from bypassd.gui import catalog, checks, sessions  # noqa: E402
+from bypassd.gui.prefs import Prefs  # noqa: E402
+from bypassd.gui.server import App, serve, split_args  # noqa: E402
+from bypassd.sessionlink import Link, read_status  # noqa: E402
+
+from test_windows import USER_SETTING, FakeReg, RunReg  # noqa: E402
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+# ---------------------------------------------------------------------------- log status
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_status_waits_for_real_connections():
+    w = sessions.LogWatch(clock=Clock())
+    w.feed("12:00:00 [bypassd] proxy on 127.0.0.1:5000 (SOCKS5 and HTTP)\n")
+    assert w.state("Steam", 5)[0] == "checking"       # a started program is not "connected"
+    w.feed("12:00:01 [bypassd] example.com:443 -> passthrough (no rule)\n")
+    level, label, _ = w.state("Steam", 5)
+    assert (level, label) == ("connected", "Connected")
+
+
+def test_status_alternative_and_problems():
+    clock = Clock()
+    w = sessions.LogWatch(clock=clock)
+    w.feed("12:00:01 [bypassd] store.steampowered.com:443 -> split (raced tcp1, 0.30s)\n"
+           "12:00:02 [bypassd] store.steampowered.com:443 -> split now uses tls1\n")
+    assert w.counts == {"alternative": 1}             # "now uses" is not a second connection
+    assert w.state("Steam", 5)[1] == "Using an alternative connection"
+    w.feed("".join(f"12:00:0{i} [bypassd] x{i}.example:443 unreachable: every split attempt was reset\n"
+                   for i in range(4)))
+    assert w.state("Steam", 5)[0] == "problem"
+    clock.t += 600                                    # failures age out of the window
+    assert w.state("Steam", 5)[0] == "alternative"
+
+
+def test_status_partial_lines_and_hint():
+    w = sessions.LogWatch(clock=Clock())
+    w.feed("12:00:01 [bypassd] a.com:443 -> tun")
+    assert not w.counts
+    w.feed("nel via tor (rule)\n")
+    assert w.counts == {"tor": 1}
+    w2 = sessions.LogWatch(clock=Clock())
+    assert "Windows proxy setting" in w2.state("App", 60)[2]   # long silence: say what to try
+
+
+def test_relay_refused_counts_as_failure():
+    w = sessions.LogWatch(clock=Clock())
+    w.feed("12:00:01 [bypassd] dmx.upc.ubisoft.com: relay refused: the upstream certificate is not valid\n")
+    assert w.failed == 1
+
+
+# ---------------------------------------------------------------------------- errors
+
+def test_last_message_skips_routine_lines():
+    out = ("bypass: starting steam.exe - the Windows proxy setting is on until it closes\n"
+           "bypass: Steam is already open outside bypass (it starts with Windows by default),\n"
+           "        so a new window would only reconnect to it. Either:\n"
+           "bypass: details in C:\\x\\proxy.log\n")
+    msg = sessions.last_message(out)
+    assert msg.startswith("Steam is already open outside bypass")
+    p = sessions.explain(msg, "Steam")
+    assert p["action"] == "restart"
+
+
+def test_explain_hides_command_line_advice():
+    p = sessions.explain("something odd happened; run: bypass relay --repair", "App")
+    assert "bypass relay" not in p["text"]
+    assert sessions.explain("", "Roblox")["text"].startswith("Bypass stopped unexpectedly")
+
+
+# ---------------------------------------------------------------------------- prefs, args, paths
+
+def test_prefs_validate_and_recent(tmp_path):
+    p = Prefs(str(tmp_path / "gui.json"))
+    with pytest.raises(ValueError):
+        p.set(theme="purple")
+    with pytest.raises(KeyError):
+        p.set(nonsense=1)
+    for i in range(9):
+        p.add_recent({"name": f"a{i}", "path": f"/a{i}", "args": ""})
+    p.add_recent({"name": "a3", "path": "/a3", "args": ""})
+    assert [r["path"] for r in p["recent"]][:2] == ["/a3", "/a8"] and len(p["recent"]) == 6
+    p.set(remember_recent=False)
+    assert p["recent"] == []
+    p.add_recent({"name": "b", "path": "/b", "args": ""})
+    assert Prefs(str(tmp_path / "gui.json"))["recent"] == []
+
+
+def test_split_args():
+    assert split_args('-silent "C:\\Program Files\\x" --a=1') == ["-silent", "C:\\Program Files\\x", "--a=1"]
+    assert split_args("") == []
+    with pytest.raises(ValueError):
+        split_args("a\0b")
+
+
+def test_validate_path(tmp_path):
+    assert catalog.validate_path("") and catalog.validate_path(str(tmp_path / "nope"))
+    f = tmp_path / ("tool.exe" if IS_WINDOWS else "tool")
+    f.write_text("x")
+    if not IS_WINDOWS:
+        assert catalog.validate_path(str(f))          # not executable
+        f.chmod(0o755)
+    assert catalog.validate_path(str(f)) is None
+
+
+# ---------------------------------------------------------------------------- Windows pieces (fakes)
+
+def test_wait_handoff_stops_on_request():
+    calls = []
+    assert winlaunch.wait_handoff(["x.exe"], is_running=lambda i: True, sleep=calls.append,
+                                  stop=lambda: len(calls) >= 3) is False
+
+
+class FakeChild:
+    def __init__(self, exits_after=None):
+        self.pid, self.n, self.exits_after = 4242, 0, exits_after
+
+    def poll(self):
+        self.n += 1
+        return 0 if self.exits_after is not None and self.n > self.exits_after else None
+
+
+def test_close_app_graceful_then_forced():
+    kills = []
+    r = winlaunch.close_app(r"C:\x\chrome.exe", FakeChild(exits_after=3), is_running=lambda i: False,
+                            sleep=lambda s: None, kill=kills.append)
+    assert r == "closed" and kills == [["/PID", "4242", "/T"]]          # never /F when it closes
+    kills.clear()
+    r = winlaunch.close_app(r"C:\x\chrome.exe", FakeChild(), is_running=lambda i: False,
+                            sleep=lambda s: None, kill=kills.append, timeout=3)
+    assert r == "forced" and kills[-1] == ["/F", "/T", "/PID", "4242"]
+
+
+def test_close_app_launcher_closes_the_handed_over_program():
+    kills = []
+    alive = {"RobloxPlayerBeta.exe": True}
+    winlaunch.close_app(r"C:\x\Bloxstrap.exe", FakeChild(exits_after=0), is_running=lambda i: alive.get(i, False),
+                        sleep=lambda s: alive.update({"RobloxPlayerBeta.exe": False}), kill=kills.append)
+    assert ["/IM", "RobloxPlayerBeta.exe"] in kills and not any("/F" in k for k in kills)
+
+
+def test_close_app_never_forces_steam():
+    r = winlaunch.close_app(r"C:\Steam\steam.exe", None, steam_shutdown=lambda *a, **k: ["steam.exe"])
+    assert r == "left"
+
+
+class IgnoringReg(FakeReg):
+    """A policy-controlled setting: writes are silently ignored."""
+
+    def write(self, values):
+        self.history.append(dict(values))
+
+
+def test_system_proxy_refuses_a_setting_that_did_not_take(tmp_path):
+    reg = IgnoringReg(USER_SETTING)
+    sp = winlaunch.SystemProxy(str(tmp_path), reg)
+    with pytest.raises(RuntimeError, match="did not accept"):
+        sp.enable(4321)
+    assert not os.path.exists(sp.backup)
+
+
+def test_leftover_and_restore(tmp_path):
+    reg = FakeReg(USER_SETTING)
+    sp = winlaunch.SystemProxy(str(tmp_path), reg)
+    sp.enable(4321)
+    data = json.load(open(sp.backup))
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    data["pid"] = dead.pid
+    json.dump(data, open(sp.backup, "w"))
+    assert checks.leftover_proxy(str(tmp_path), reg) is True
+    assert checks.restore_proxy(str(tmp_path), reg) == "restored"
+    assert reg.values == USER_SETTING
+    assert checks.leftover_proxy(str(tmp_path), reg) is False
+    assert checks.restore_proxy(str(tmp_path), reg) == "nothing"
+
+
+# ---------------------------------------------------------------------------- link file
+
+def test_link_inactive_without_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("BYPASSD_SESSION_STATUS", raising=False)
+    link = Link.from_env()
+    link.update(phase="x")
+    assert not link.active and not link.stop_requested()
+    link = Link(str(tmp_path / "s.json"), str(tmp_path / "stop"))
+    link.update(phase="running", pid=1)
+    assert read_status(str(tmp_path / "s.json"))["phase"] == "running"
+    (tmp_path / "stop").write_text("")
+    assert link.stop_requested()
+
+
+# ---------------------------------------------------------------------------- real sessions
+
+class Upstream:
+    """A local plain TCP server the test app talks to through bypass."""
+
+    def __init__(self):
+        self.s = socket.socket()
+        self.s.bind(("127.0.0.1", 0))
+        self.s.listen(16)
+        self.port = self.s.getsockname()[1]
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                return
+            try:
+                c.recv(1024)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            finally:
+                c.close()
+
+
+APP = r'''
+import os, socket, sys, time, urllib.parse
+p = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+for _ in range(600):
+    try:
+        s = socket.create_connection((p.hostname, p.port), timeout=5)
+        s.sendall(b"CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: x\r\n\r\n" % int(sys.argv[1]))
+        s.recv(1024)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.recv(1024)
+        s.close()
+    except OSError:
+        pass
+    time.sleep(0.5)
+'''
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("BYPASSD_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("BYPASSD_CONFIG", str(tmp_path / "cfg" / "config.json"))
+    app = tmp_path / "netapp.py"
+    app.write_text(APP)
+    return tmp_path, str(app)
+
+
+def wait_for(cond, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = cond()
+        if v:
+            return v
+        time.sleep(0.25)
+    raise AssertionError("timed out")
+
+
+def _spec(app, port):
+    # --host-net: the run takes the Windows code path (proxy variables) on any OS.
+    return {"name": "Netapp", "key": "netapp", "cmd": [sys.executable, app, str(port)],
+            "path": sys.executable, "args": [], "scope": "app", "extra_flags": ["--host-net"]}
+
+
+def test_session_connects_and_stops_cleanly(env):
+    tmp, app = env
+    up = Upstream()
+    m = sessions.Manager(str(tmp / "state"))
+    s = m.start(_spec(app, up.port))
+    d = wait_for(lambda: (lambda d: d if d["state"]["level"] == "connected" else None)(s.to_dict()))
+    assert d["counts"].get("direct", 0) >= 1 and d["port"]
+    run_dir = s.status["run_dir"]
+    with pytest.raises(ValueError):
+        m.start(_spec(app, up.port))                  # the same app twice
+    m.stop(s.id)
+    d = wait_for(lambda: (lambda d: d if d["phase"] == "done" else None)(s.to_dict()), timeout=60)
+    assert d["state"]["level"] == "stopped"
+    assert read_status(os.path.join(s.folder, "status.json"))["phase"] == "done"
+    assert not os.path.exists(os.path.join(run_dir, ".active"))   # the run cleaned up itself
+    assert any(x["text"].startswith("Started Netapp") for x in m.activity)
+
+
+def test_session_that_cannot_start_explains_why(env):
+    tmp, _ = env
+    m = sessions.Manager(str(tmp / "state"))
+    s = m.start({"name": "Ghost", "key": "ghost", "cmd": [str(tmp / "missing.exe")], "args": [],
+                 "scope": "app", "extra_flags": ["--host-net"]})
+    d = wait_for(lambda: (lambda d: d if d["phase"] == "done" else None)(s.to_dict()))
+    assert d["state"]["level"] == "failed" and d["state"]["detail"]
+
+
+def test_sessions_survive_an_app_restart(env):
+    tmp, app = env
+    up = Upstream()
+    m = sessions.Manager(str(tmp / "state"))
+    s = m.start(_spec(app, up.port))
+    wait_for(lambda: s.status.get("phase") == "running")
+    m2 = sessions.Manager(str(tmp / "state"))          # the app crashed and was opened again
+    assert s.id in m2.sessions
+    m2.stop(s.id)
+    wait_for(lambda: not s.alive(), timeout=60)
+
+
+# ---------------------------------------------------------------------------- the local API
+
+def _req(port, path, token=None, body=None, host=None, ctype="application/json"):
+    headers = {}
+    if token:
+        headers["X-Bypass-Token"] = token
+    if host:
+        headers["Host"] = host
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = ctype
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
+@pytest.fixture
+def server(env):
+    tmp, app = env
+    a = App(str(tmp / "state"), str(tmp / "cfg" / "config.json"), str(tmp / "cfg" / "gui.json"),
+            reg=RunReg(), extra_flags=["--host-net"])
+    httpd, port, token = serve(a)
+    yield a, port, token, app
+    a.manager.stop_all(wait=30)
+    httpd.shutdown()
+
+
+def test_api_requires_token_host_and_json(server):
+    a, port, token, _ = server
+    assert _req(port, "/api/state")[0] == 403
+    assert _req(port, "/api/state", token="wrong")[0] == 403
+    assert _req(port, "/api/state", token=token, host="evil.example:80")[0] == 403
+    assert _req(port, "/api/stop", token=token, body={}, ctype="text/plain")[0] == 415
+    code, body, _ = _req(port, "/api/state", token=token)
+    assert code == 200 and json.loads(body)["version"]
+    code, body, headers = _req(port, "/")
+    assert code == 200 and b"app.js" in body and "script-src 'self'" in headers["Content-Security-Policy"]
+    assert _req(port, "/../server.py")[0] == 404
+    assert _req(port, "/api/nope", token=token, body={})[0] == 404
+
+
+def test_api_start_asks_before_using_the_windows_proxy(server):
+    a, port, token, _ = server
+    started = []
+    a.manager.start = lambda spec: started.append(spec) or type("S", (), {"id": "x"})()
+    code, body, _ = _req(port, "/api/start", token=token, body={"app_id": "everything"})
+    r = json.loads(body)
+    assert r["need_consent"] and "Windows proxy setting" in r["scope_text"] and not started
+    r = json.loads(_req(port, "/api/start", token=token,
+                        body={"app_id": "everything", "consent": True, "remember": True})[1])
+    assert r["session"] == "x" and started[0]["hold"]
+    assert json.loads(_req(port, "/api/start", token=token, body={"app_id": "everything"})[1])["session"]
+
+
+def test_api_start_rejects_bad_paths(server):
+    a, port, token, _ = server
+    r = json.loads(_req(port, "/api/start", token=token, body={"path": "/no/such/program"})[1])
+    assert "doesn't exist" in r["error"]
+
+
+def test_api_full_session_through_the_server(server):
+    a, port, token, app = server
+    up = Upstream()
+    exe = sys.executable
+    r = json.loads(_req(port, "/api/start", token=token,
+                        body={"path": exe, "args": f'"{app}" {up.port}'})[1])
+    sid = r["session"]
+
+    def state():
+        st = json.loads(_req(port, "/api/state", token=token)[1])
+        return next(s for s in st["sessions"] if s["id"] == sid), st
+
+    wait_for(lambda: state()[0]["state"]["level"] == "connected")
+    st = state()[1]
+    assert st["recent"][0]["path"] == os.path.abspath(exe)
+    _req(port, "/api/stop", token=token, body={"id": sid})
+    wait_for(lambda: state()[0]["phase"] == "done", timeout=60)
+    assert state()[0]["state"]["level"] == "stopped"
+    assert any("Started" in x["text"] for x in state()[1]["activity"])
+
+
+def test_api_restore_proxy(server):
+    a, port, token, _ = server
+    r = json.loads(_req(port, "/api/restore-proxy", token=token, body={})[1])
+    assert r["result"] == "nothing"
+
+
+def test_api_checks_job(server):
+    a, port, token, _ = server
+    _req(port, "/api/checks", token=token, body={})
+    st = wait_for(lambda: (lambda s: s if s["jobs"]["checks"]["result"] else None)(
+        json.loads(_req(port, "/api/state", token=token)[1])))
+    ids = {c["id"] for c in st["jobs"]["checks"]["result"]}
+    assert {"install", "service", "proxy", "tor"} <= ids
+    assert next(c for c in st["jobs"]["checks"]["result"] if c["id"] == "service")["state"] == "ok"
+
+
+def test_window_close_detection(tmp_path):
+    a = App(str(tmp_path / "s"), str(tmp_path / "c.json"), str(tmp_path / "g.json"))
+    a.last_poll = 100.0
+    assert not a.window_closed(now=101)                # the page is still asking
+    a.do_bye({})
+    a.bye_at = 100.2
+    assert a.window_closed(now=103)                    # goodbye, and no poll since
+    a.last_poll = 101.0                                # a reload: asked again after the goodbye
+    assert not a.window_closed(now=104)
+    assert a.window_closed(now=192)                    # silent for 90 s: gone

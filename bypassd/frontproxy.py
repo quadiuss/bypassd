@@ -229,6 +229,7 @@ class FrontProxy(Proxy):
                 log(f"{host}:{port} connect failed: {type(e).__name__}")
                 c.sendall(fail)
                 return
+            log(f"{host}:{port} -> passthrough (not a TLS port)")
             c.sendall(ok)
             if early:
                 up.sendall(early)

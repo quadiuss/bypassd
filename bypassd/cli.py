@@ -903,10 +903,15 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     extras = [x for x, on in (("desync", bool(desync)), ("Tor", use_tor)) if on]
     print(f"bypass: starting {name}" + (f" (with {' + '.join(extras)})" if extras else ""), file=sys.stderr)
     started = time.time()
+    from .sessionlink import Link
+    link = Link.from_env()          # started from the desktop app: report the run folder
+    link.update(pid=os.getpid(), run_dir=run_dir, phase="running", mode="namespace")
+    rc = 1
     try:
         rc = launch(cmd, eff, eff_path, pre=pre, ready=ready, verbose=verbose, log_path=log_path,
                     debug_net=debug_net)
     finally:
+        link.update(phase="done", rc=rc)
         if use_tor:
             save_tor_cache(run_dir, sd)
         try:
@@ -929,6 +934,7 @@ HELP = """\
 bypass - run programs so that blocked sites work, without a system-wide VPN
 
 Everyday:
+  bypass app                         open the Bypass desktop app (needs Chromium/Chrome)
   bypass sober                       launch a saved app (see: bypass apps)
   bypass <command> [args...]         run any command through the bypass
                                      e.g. bypass curl https://store.steampowered.com
@@ -975,6 +981,7 @@ HELP_WINDOWS = """\
 bypass - run programs so that blocked sites work, without a VPN (Windows)
 
 Everyday:
+  bypass app                         open the Bypass app (the same as Start menu > Bypass)
   bypass roblox                      Roblox (through Bloxstrap if you have it)
   bypass steam                       Steam
   bypass --restart steam             Steam is already open: close it cleanly, reopen it here
@@ -1496,6 +1503,10 @@ def main(argv=None):
         return cmd_help()
 
     head = argv[0]
+    if head == "app":
+        # The desktop app (the same as the Start-menu "Bypass").
+        from .gui.__main__ import main as app_main
+        return app_main(argv[1:])
     if IS_WINDOWS:
         if head == "on":
             return winlaunch.run([], effective_config(load_config(default_config(config))), tor=bool(tor),

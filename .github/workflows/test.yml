@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pytest
-      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py tests/test_relay.py
+      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py tests/test_relay.py tests/test_gui.py
       - name: Build the student bundles
         run: release/build-bundles.sh
       - uses: actions/upload-artifact@v4
@@ -28,7 +28,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pytest .
       - name: Unit tests (fake registry)
-        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py tests/test_relay.py
+        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py tests/test_relay.py tests/test_gui.py
       - name: bypass help / doctor
         run: |
           bypass help
@@ -310,6 +310,40 @@ jobs:
           $p = [Environment]::GetEnvironmentVariable('Path', 'User')
           if ($p -match 'Programs\\bypass') { Write-Output "PATH entry still there"; exit 1 }
           Write-Output "uninstalled cleanly"
+
+  installer:
+    # The Windows installer: built with Inno Setup from the bundle, then installed, used through
+    # the app's own API and window, upgraded and uninstalled (tests/windows_installer.ps1).
+    needs: linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/download-artifact@v4
+        with: {name: bundles, path: dist}
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build Bypass-Setup.exe
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File release\windows\build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/Bypass-Setup-*.exe
+      - name: Install, use, upgrade, uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\Bypass-Setup-*.exe).FullName
+          pwsh -File tests\windows_installer.ps1 -Setup $setup -Shots "$env:RUNNER_TEMP\shots"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer-screenshots
+          path: ${{ runner.temp }}/shots
 
   windivert-check:
     # 0.6 Phase 4a: can WinDivert load on GitHub's Windows machines, and does Defender object?

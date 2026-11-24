@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bypassd"
-version = "0.6.2"
+version = "0.7.0"
 description = "Run any program so that SNI-filtered sites work for it, without a VPN (Linux: rootless network namespace; Windows: local proxy) with a per-site TLS split"
 readme = "USAGE.md"
 requires-python = ">=3.10"
@@ -25,8 +25,12 @@ classifiers = [
 [project.scripts]
 bypass = "bypassd.cli:main"
 
+[project.gui-scripts]
+bypass-app = "bypassd.gui.__main__:main"
+
 [tool.setuptools]
-packages = ["bypassd"]
+packages = ["bypassd", "bypassd.gui"]
 
 [tool.setuptools.package-data]
 bypassd = ["defaults.json", "README.md", "COVERAGE.md"]
+"bypassd.gui" = ["static/*"]

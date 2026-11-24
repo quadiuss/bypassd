@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Bypass</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="brand"><img src="icon.svg" alt="" width="22" height="22"><span>Bypass</span></div>
+    <nav class="tabs" aria-label="Sections">
+      <button class="tab" data-view="home" aria-current="page">Home</button>
+      <button class="tab" data-view="settings">Settings</button>
+      <button class="tab" data-view="diag">Diagnostics<span class="tab-dot" id="diag-dot" hidden></span></button>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="view" id="view-home" aria-labelledby="home-title">
+      <div class="hero">
+        <h1 id="home-title">Bypass</h1>
+        <p class="sub">Run apps through a connection that works.</p>
+      </div>
+      <div id="home-banner"></div>
+      <div id="home-sessions"></div>
+      <div id="home-launcher"></div>
+    </section>
+    <section class="view" id="view-settings" hidden aria-label="Settings"></section>
+    <section class="view" id="view-diag" hidden aria-label="Diagnostics"></section>
+  </main>
+</div>
+<div id="setup" class="setup" hidden></div>
+<div id="modal" class="modal-backdrop" hidden></div>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<div id="offline" class="offline" hidden>
+  <div class="offline-card">
+    <div class="spinner big" aria-hidden="true"></div>
+    <h2>Bypass has closed</h2>
+    <p>This window lost its connection to Bypass. Open Bypass again from the Start menu.</p>
+  </div>
+</div>
+</body>
+</html>

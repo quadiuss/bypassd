@@ -19,8 +19,10 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT" "$CACHE"
 
 copy_package() {   # $1 = destination folder that will contain bypassd/
-  mkdir -p "$1/bypassd"
+  mkdir -p "$1/bypassd/gui/static"
   cp "$REPO"/bypassd/*.py "$REPO/bypassd/defaults.json" "$1/bypassd/"
+  cp "$REPO"/bypassd/gui/*.py "$1/bypassd/gui/"
+  cp "$REPO"/bypassd/gui/static/* "$1/bypassd/gui/static/"
 }
 
 # ---------------------------------------------------------------- Linux: one .pyz file
@@ -58,12 +60,22 @@ rem Installs bypass for this Windows user (no administrator rights needed).
 echo.
 pause
 EOF
+crlf "$W/Open Bypass.cmd" <<'EOF'
+@start "" "%~dp0python\pythonw.exe" -m bypassd.gui
+EOF
+python3 -I "$REPO/release/windows/make_icon.py" "$W/bypass.ico"
 crlf "$W/README.txt" <<EOF
-bypass $VER for Windows
-=======================
+bypass $VER for Windows (portable)
+==================================
 
-Install:   double-click Install.cmd   (no admin rights, nothing else to download)
-Then open a NEW terminal (PowerShell or cmd) and use:
+The easiest way to get Bypass is the installer, Bypass-Setup-$VER.exe: it adds Bypass to
+the Start menu and to Settings > Apps. This zip is the portable version:
+
+  Open Bypass.cmd   opens the Bypass app from this folder, without installing anything.
+  Install.cmd       installs it for this Windows user (no admin rights): Start menu, and the
+                    bypass command for terminals.
+
+The bypass command (open a NEW terminal after Install.cmd):
 
   bypass roblox          Roblox (exit Roblox first)
   bypass steam           Steam  (Steam menu > Exit first)

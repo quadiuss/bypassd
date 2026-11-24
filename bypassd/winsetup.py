@@ -97,11 +97,12 @@ def _broadcast_env_change():
 
 # ---------------------------------------------------------------------------- shortcuts
 
-def _shortcut(lnk, target, args, workdir, desc):
+def _shortcut(lnk, target, args, workdir, desc, icon=None):
     ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BP_LNK);"
           "$s.TargetPath=$env:BP_TARGET;$s.Arguments=$env:BP_ARGS;$s.WorkingDirectory=$env:BP_DIR;"
-          "$s.Description=$env:BP_DESC;$s.Save()")
-    env = dict(os.environ, BP_LNK=lnk, BP_TARGET=target, BP_ARGS=args, BP_DIR=workdir, BP_DESC=desc)
+          "$s.Description=$env:BP_DESC;if($env:BP_ICON){$s.IconLocation=$env:BP_ICON};$s.Save()")
+    env = dict(os.environ, BP_LNK=lnk, BP_TARGET=target, BP_ARGS=args, BP_DIR=workdir, BP_DESC=desc,
+               BP_ICON=icon if icon and os.path.exists(icon) else "")
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
                            capture_output=True, text=True, creationflags=0x08000000, timeout=60)
@@ -116,6 +117,11 @@ def make_shortcuts(dest):
     os.makedirs(menu, exist_ok=True)
     cmd = os.path.join(dest, "bypass.cmd")
     made = []
+    pyw = os.path.join(dest, "python", "pythonw.exe")
+    if os.path.exists(pyw) and _shortcut(os.path.join(menu, "Bypass.lnk"), pyw, "-m bypassd.gui", dest,
+                                         "Run apps through a connection that works",
+                                         icon=os.path.join(dest, "bypass.ico")):
+        made.append("Bypass")
     items = [("Bypass on", "on", "Bypass on for programs that follow the Windows proxy setting"),
              ("Bypass off", "off", "Undo the Windows proxy setting if a bypass run was killed")]
     if winlaunch.find_roblox():
@@ -154,13 +160,79 @@ def install():
     return 0
 
 
+def installed_by_setup(folder=None):
+    """True if Bypass-Setup.exe installed this folder (it then owns uninstalling it)."""
+    return os.path.isfile(os.path.join(folder or dest_dir(), "unins000.exe"))
+
+
+def _quit_gui():
+    """Ask a running desktop app to stop its sessions and close (they restore what they set)."""
+    try:
+        from .gui.__main__ import main as gui_main
+        gui_main(["--quit"])
+    except Exception:                   # noqa: BLE001 - uninstalling must go on regardless
+        pass
+
+
+def _undo_changes(out=print):
+    """Everything bypass may have changed for this user, put back (idempotent)."""
+    from . import winlaunch, winrelay
+    _quit_gui()
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        winlaunch.turn_off()
+        winlaunch.autostart_off(quiet=True)
+    if winrelay.off(winlaunch.state_dir(), out=out) != 0:
+        out("bypass: the relay certificate could not be removed; see above.")
+    try:
+        from .gui import desktop
+        desktop.signin_set(False)
+    except OSError:
+        pass
+
+
+def register(add_path):
+    """Run by Bypass-Setup.exe after copying the files: the `bypass` command (optional) and
+    no leftovers from a zip install of an older version (its own Start-menu folder)."""
+    dest = dest_dir()
+    if add_path:
+        path_add(dest)
+    else:
+        path_remove(dest)
+    shutil.rmtree(start_menu_dir(), ignore_errors=True)
+    return 0
+
+
+def unregister():
+    """Run by the uninstaller before it removes the files: undo every change, then remove
+    bypass's own working files (logs, runs, the relay CA, the app window's profile).
+    Settings in %APPDATA%\bypassd are removed only if the user agrees (asked by the setup)."""
+    from . import winlaunch
+    _undo_changes(out=lambda *_: None)
+    path_remove(dest_dir())
+    shutil.rmtree(start_menu_dir(), ignore_errors=True)
+    shutil.rmtree(winlaunch.state_dir(), ignore_errors=True)
+    return 0
+
+
 def uninstall():
     dest = dest_dir()
+    if installed_by_setup(dest) and _same(bundle_dir(), dest):
+        print("Bypass was installed with Bypass-Setup. Remove it in Windows Settings > Apps >\n"
+              "Installed apps > Bypass > Uninstall.")
+        return 1
+    _quit_gui()
     from . import winlaunch
     winlaunch.turn_off()
     winlaunch.autostart_off(quiet=True)
     from . import winrelay
     winrelay.off(winlaunch.state_dir(), out=lambda *_: None)
+    try:
+        from .gui import desktop
+        desktop.signin_set(False)
+    except OSError:
+        pass
     if path_remove(dest):
         print("Removed bypass from your PATH.")
     shutil.rmtree(start_menu_dir(), ignore_errors=True)
@@ -183,4 +255,8 @@ def main(argv):
         return install()
     if cmd == "uninstall":
         return uninstall()
+    if cmd == "register":
+        return register("--path" in argv)
+    if cmd == "unregister":
+        return unregister()
     sys.exit(f"unknown command {cmd}")

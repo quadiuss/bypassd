@@ -241,17 +241,21 @@ def pid_alive(pid):
 _NO_WINDOW = 0x08000000 if IS_WINDOWS else 0       # CREATE_NO_WINDOW
 
 
-def wait_handoff(images, is_running=None, sleep=time.sleep, grace=3):
+def wait_handoff(images, is_running=None, sleep=time.sleep, grace=3, stop=None):
     """Wait while any of `images` runs. A launcher may exit a moment before the program it
-    hands over to appears, so "nothing runs" must hold for `grace` checks in a row."""
+    hands over to appears, so "nothing runs" must hold for `grace` checks in a row.
+    Returns False if `stop()` asked to end early."""
     is_running = is_running or running
     quiet = 0
     while quiet < grace:
+        if stop and stop():
+            return False
         if any(is_running(i) for i in images):
             quiet = 0
         else:
             quiet += 1
         sleep(2 if quiet == 0 else 1)
+    return True
 
 
 STEAM_IMAGES = ("steam.exe", "steamwebhelper.exe")
@@ -274,6 +278,41 @@ def shutdown_steam(exe, is_running=None, sleep=time.sleep, timeout=90, popen=sub
             return []
         sleep(1)
     return left
+
+
+def _taskkill(args, run=subprocess.run):
+    try:
+        run(["taskkill", *args], capture_output=True, creationflags=_NO_WINDOW, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def close_app(cmd0, child, is_running=None, sleep=time.sleep, timeout=15, kill=_taskkill,
+              steam_shutdown=None):
+    """Stop button: ask the program this run started to close, as its own window's close
+    button would (Steam: as Steam menu > Exit). Only the run's own process tree, and for a
+    launcher the program it handed over to, is touched. Forced only after `timeout` seconds.
+    Returns "closed", "forced" or "left" (Steam that did not exit; never forced)."""
+    is_running = is_running or running
+    exe = app_key(cmd0)
+    if exe == "steam.exe":
+        left = (steam_shutdown or shutdown_steam)(cmd0, is_running=is_running, sleep=sleep, timeout=60)
+        return "left" if left else "closed"
+    images = [i for i in WATCH.get(exe, []) if i.lower() != exe]
+    alive = lambda: (child is not None and child.poll() is None) or any(is_running(i) for i in images)  # noqa: E731
+    if child is not None and child.poll() is None:
+        kill(["/PID", str(child.pid), "/T"])
+    for img in images:
+        kill(["/IM", img])
+    for _ in range(int(timeout)):
+        if not alive():
+            return "closed"
+        sleep(1)
+    if child is not None and child.poll() is None:
+        kill(["/F", "/T", "/PID", str(child.pid)])
+    for img in images:
+        kill(["/F", "/IM", img])
+    return "forced"
 
 
 # ---------------------------------------------------------------------------- system proxy
@@ -473,6 +512,13 @@ class SystemProxy:
             "AutoConfigURL": None,      # a PAC script would override the manual setting
             "AutoDetect": [0, REG_DWORD],
         })
+        now = self.reg.read()
+        if (now.get("ProxyServer") or [None])[0] != f"127.0.0.1:{port}" or \
+                (now.get("ProxyEnable") or [0])[0] != 1:
+            # Never start the program on a setting that did not take: it would bypass nothing.
+            self._restore(self._load() or {"values": saved})
+            raise RuntimeError("Windows did not accept the proxy setting (a policy or another "
+                               "program may control it)")
 
     def disable(self):
         data = self._load()
@@ -614,12 +660,15 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
     keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
     from .frontproxy import FrontProxy
+    from .sessionlink import Link
+    link = Link.from_env()
     sd = sd or state_dir()
     os.makedirs(sd, exist_ok=True)
     run_dir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=_runs(sd))
     open(os.path.join(run_dir, ".active"), "w").close()
     if info is not None:
         info["run_dir"] = run_dir
+    link.update(pid=os.getpid(), run_dir=run_dir, phase="starting")
     log_path = os.path.join(run_dir, "proxy.log")
     logfh = _log_to(log_path, verbose)
     _write_last(sd, log_path)
@@ -648,7 +697,12 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                   "certificate;\n        run: bypass relay --repair", file=sys.stderr)
     tor_proc = None
     if tor:
-        tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
+        link.update(phase="tor")
+        try:
+            tor_proc, eff["tunnel_socks5"] = start_tor(run_dir)
+        except SystemExit:
+            link.update(phase="done", rc=1)
+            raise
 
     try:
         if not hold:
@@ -685,6 +739,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                 mode = "env"           # Linux --host-net: there is no Windows proxy setting
     except SystemExit:
         # Refused before anything ran: leave no empty run behind (`bypass report` shows the last 3).
+        link.update(phase="done", rc=1, run_dir=None)
         proxymod.set_log_stream(None)
         logfh.close()
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -694,6 +749,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
 
     px = FrontProxy(eff, sd)
     port = px.start()
+    link.update(port=port, mode=mode)
     env = dict(os.environ)
     url = f"http://127.0.0.1:{port}"
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -710,7 +766,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
-    close_handle = snap = None
+    close_handle = snap = child = None
     try:
         if mode == "system":
             for note in sysproxy.notes():
@@ -728,23 +784,45 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             print(f"bypass: on. Programs that follow the Windows proxy setting now use the bypass.\n"
                   f"        Start Roblox, Steam or a browser normally. Press Ctrl-C to turn it off.",
                   file=sys.stderr)
-            while True:
+            link.update(phase="running")
+            while not link.stop_requested():
                 time.sleep(1)
+            raise KeyboardInterrupt
         print(f"bypass: starting {name}" + (" (with Tor)" if tor else "")
               + (" - the Windows proxy setting is on until it closes" if mode == "system" else ""),
               file=sys.stderr)
-        child = subprocess.Popen(cmd, env=env)
-        while child.poll() is None:
+        # Started from the desktop app: the program gets no console streams of ours.
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                 "stderr": subprocess.DEVNULL} if link.active else {}
+        child = subprocess.Popen(cmd, env=env, **quiet)
+        link.update(phase="running", app_pid=child.pid)
+        while child.poll() is None and not link.stop_requested():
             time.sleep(0.5)
+        if link.stop_requested():
+            raise KeyboardInterrupt
         rc = child.returncode
         images = WATCH.get(app_key(cmd[0]))
         if images:
             # The launcher handed over to the real program: stay up while it runs.
-            wait_handoff(images)
+            if not wait_handoff(images, stop=link.stop_requested):
+                raise KeyboardInterrupt
     except KeyboardInterrupt:
+        if link.stop_requested() and not hold:
+            link.update(phase="stopping")
+            print(f"bypass: stop requested: asking {name} to close...", file=sys.stderr)
+            how = close_app(cmd[0], child)
+            link.update(app_closed=how)
+            if how == "left":
+                print(f"bypass: {name} did not exit; it stays open without bypass.", file=sys.stderr)
         rc = 130
     except RuntimeError as e:
         print(f"bypass: {e}", file=sys.stderr)
+        rc = 1
+    except OSError as e:
+        # The program could not be started (missing, not a program, blocked), or a setting
+        # could not be changed. Everything changed so far is undone below.
+        what = f"could not start {name}" if child is None else "stopped"
+        print(f"bypass: {what}: {e.strerror or e}", file=sys.stderr)
         rc = 1
     finally:
         if snap is not None:
@@ -768,6 +846,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             os.unlink(os.path.join(run_dir, ".active"))
         except OSError:
             pass
+        link.update(phase="done", rc=rc)
     if rc not in (0, 130):
         print(f"bypass: details in {log_path}", file=sys.stderr)
     return rc
