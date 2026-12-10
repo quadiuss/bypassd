@@ -260,7 +260,7 @@ class App:
                     "scope": info["scope"]}
         is_system = spec.get("hold") or spec.get("scope") == "system"
         if is_system and not b.get("consent") and spec["key"] not in self.prefs["system_ok"]:
-            if spec.get("hold") and self.store_state() in ("off", "partly"):
+            if spec.get("hold") and (self.store_state() or {}).get("status") in ("off", "partly"):
                 scope_text += (" Microsoft Store apps (Store, Xbox, Mail...) can't reach it until you "
                                "allow them in Settings; until then they may go offline while it's on.")
             return {"need_consent": True, "name": spec["name"], "scope_text": scope_text,
@@ -482,21 +482,30 @@ class App:
         if not desktop.open_link(b.get("name")):
             return {"error": "Unknown link."}
 
-    _store, _store_at = None, 0
+    _store, _store_at, _store_busy = None, 0, False
+
+    def store_dir(self):
+        return os.path.dirname(self.cfg_path)       # kept on uninstall, unlike the state folder
 
     def store_state(self):
-        """Whether Microsoft Store apps may reach Bypass (checked once a minute)."""
+        """Whether Microsoft Store apps may reach Bypass. Refreshed in the background (it runs
+        CheckNetIsolation), every 5 minutes and after the Allow/Undo job."""
         if not IS_WINDOWS:
             return None
         job = self.jobs["store"]
-        if self._store is None or (not job.running and (time.time() - self._store_at > 60
-                                                        or (job.finished or 0) > self._store_at)):
-            from .. import winstore
-            try:
-                self._store = winstore.status(self.sd)
-            except OSError:
-                self._store = None
-            self._store_at = time.time()
+        due = (time.time() - self._store_at > 300 or (job.finished or 0) > self._store_at)
+        if due and not job.running and not self._store_busy:
+            self._store_busy, self._store_at = True, time.time()
+
+            def refresh():
+                from .. import winstore
+                try:
+                    self._store = winstore.status(self.store_dir())
+                except OSError:
+                    pass
+                finally:
+                    self._store_busy = False
+            threading.Thread(target=refresh, daemon=True).start()
         return self._store
 
     def do_store_apps(self, b):
@@ -507,12 +516,13 @@ class App:
 
         def run():
             from .. import winstore
-            r = winstore.allow(self.sd) if on else winstore.undo(self.sd)
-            self.note("info" if r in ("allowed", "off") else "warn", {
+            r = winstore.allow(self.store_dir()) if on else winstore.undo(self.store_dir())
+            self.note("info" if r in ("allowed", "off", "nothing") else "warn", {
                 "allowed": "Microsoft Store apps can now use Bypass.",
                 "off": "Microsoft Store apps are isolated again.",
+                "nothing": "Bypass hadn't changed anything for Store apps; nothing to undo.",
                 "declined": "Windows' permission prompt was declined; nothing changed.",
-                "failed": "Windows didn't accept every change; see Help."}[r])
+                "failed": "Windows didn't accept every change."}[r])
             return {"result": r}
         self.jobs["store"].start(run)
 

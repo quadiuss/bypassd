@@ -185,14 +185,28 @@ def _undo_changes(out=print):
         winlaunch.autostart_off(quiet=True)
     if winrelay.off(winlaunch.state_dir(), out=out) != 0:
         out("bypass: the relay certificate could not be removed; see above.")
-    try:
-        from . import winstore
-        winstore.undo(winlaunch.state_dir())     # only the Store-app exemptions Bypass added
-    except OSError:
-        pass
+    undo_store_apps(out)
     try:
         from .gui import desktop
         desktop.signin_set(False)
+    except OSError:
+        pass
+
+
+def undo_store_apps(out=print):
+    """Remove the Store-app exemptions Bypass added (Windows asks for permission). The record
+    is kept with the settings if that does not happen, so it can be undone later."""
+    try:
+        from . import winlaunch, winstore
+        cfg_dir = os.path.dirname(winlaunch.config_path())
+        if not winstore.recorded(cfg_dir):
+            return
+        out("bypass: removing the permission Microsoft Store apps had to reach Bypass "
+            "(Windows asks for administrator permission)...")
+        r = winstore.undo(cfg_dir)
+        if r not in ("off", "nothing"):
+            out("bypass: that was not undone; it stays recorded in %APPDATA%\\bypassd and can be\n"
+                "        undone by installing Bypass again: Settings > Microsoft Store apps > Undo.")
     except OSError:
         pass
 
@@ -238,6 +252,7 @@ def uninstall():
         desktop.signin_set(False)
     except OSError:
         pass
+    undo_store_apps()
     if path_remove(dest):
         print("Removed bypass from your PATH.")
     shutil.rmtree(start_menu_dir(), ignore_errors=True)

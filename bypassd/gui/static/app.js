@@ -498,12 +498,16 @@ function renderSettings() {
           : h("button", { class: "btn", onclick: () => relayFlow(!on) }, on ? "Turn off" : r.sites.length ? "Set up again" : "Turn on")));
     }
     if (S.store_apps) {
-      const allowed = S.store_apps === "allowed";
+      const st = S.store_apps.status, mine = S.store_apps.mine;
+      const allowed = st === "allowed";
+      const buttons = S.jobs.store.running ? [h("span", { class: "row muted small" }, h("span", { class: "spinner" }), "Waiting for Windows")]
+        : [mine ? h("button", { class: "btn subtle", onclick: () => storeFlow(false) }, "Undo") : null,
+           allowed ? null : h("button", { class: "btn", onclick: () => storeFlow(true) }, "Allow")].filter(Boolean);
       conn.push(setting("Microsoft Store apps with All apps",
         allowed ? "Allowed: Store apps (Store, Xbox, Mail, Netflix...) can use Bypass when All apps is on."
-          : "Windows keeps Store apps from reaching programs on this PC, so with All apps on they go offline. Allowing them needs administrator permission once.",
-        S.jobs.store.running ? h("span", { class: "row muted small" }, h("span", { class: "spinner" }), "Waiting for Windows")
-          : h("button", { class: "btn", onclick: () => storeFlow(!allowed) }, allowed ? "Undo" : "Allow")));
+          : st === "partly" ? "Some Store apps are allowed; newer ones aren't yet. Allow them too, or undo what Bypass allowed."
+            : "Windows keeps Store apps from reaching programs on this PC, so with All apps on they go offline. Allowing them needs administrator permission once.",
+        buttons.length ? h("div", { class: "row", style: "gap:6px" }, buttons) : h("span", { class: "tag" }, "Allowed")));
     }
     conn.push(h("div", { class: "setting" }, h("details", { class: "more grow" }, h("summary", {}, "How Bypass connects"),
       h("div", { class: "inner methods" },

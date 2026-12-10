@@ -137,6 +137,9 @@ bypass remove-app myapp
 - **All apps** (the switch under the tiles) turns on the Windows proxy setting, so every app
   that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself. Apps that
   were already open keep their old connections: Bypass names them; restart them.
+  **Microsoft Store apps** (Store, Xbox, Mail, Netflix...) are isolated by Windows and go
+  offline while All apps is on, unless you allow them once in Settings (Windows asks for
+  administrator permission; Undo, or uninstalling Bypass, puts it back).
 - Steam, Roblox, Firefox and most programs you add use the **Windows proxy setting** too
   (other apps that follow it go through Bypass meanwhile); Bypass asks you the first time.
 - **Hints** appear on a running app when Bypass can tell what would help, for example the

@@ -85,6 +85,10 @@ choose an app, press **Start**, see whether it is really connected, press **Stop
 - **All apps** is a switch, not an app. With it on, Steam/Roblox/Firefox just open (the
   setting already points at Bypass). Hints name apps that still connect directly (they were
   open before) and suggest the Ubisoft fix when Ubisoft's server keeps failing.
+- **Microsoft Store apps** may not connect to this PC (AppContainer isolation), so All apps
+  cuts them off. Settings offers Windows' own `CheckNetIsolation LoopbackExempt` for this
+  user's Store apps in one elevated step (one prompt); the SIDs added are recorded and only
+  those are removed by Undo or uninstall.
 - **No fake settings.** "Automatic connection method" is shown as always on because the
   engine always chooses per site; there is no per-app method switch to show. "Start minimized
   to the tray" is not offered: there is no tray icon.

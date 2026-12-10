@@ -8,7 +8,8 @@ which needs administrator permission.
 
 `allow()` exempts every Store app of this user in ONE elevated step (one Windows prompt) and
 records exactly which ones it added; `undo()` removes those, and nothing else (exemptions made by
-other tools, such as Fiddler's, stay).
+other tools, such as Fiddler's, stay). The record lives with the settings (%APPDATA%\bypassd), so
+it survives an uninstall whose undo was declined, and a reinstall can still undo it.
 """
 import json
 import os
@@ -54,15 +55,18 @@ def appcontainers():
 
 
 def exempted(run=subprocess.run):
-    """SIDs Windows currently lets connect to this PC (CheckNetIsolation -s, no admin)."""
+    """SIDs Windows currently lets connect to this PC (CheckNetIsolation -s, no admin), or None
+    if that could not be read (not the same as "none")."""
     if not IS_WINDOWS:
         return set()
     try:
         r = run(["CheckNetIsolation.exe", "LoopbackExempt", "-s"], capture_output=True, text=True,
                 errors="replace", creationflags=_NO_WINDOW, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        return set()
-    return set(re.findall(r"SID:\s*(S-1-15-2[-\d]+)", r.stdout or ""))
+        return None
+    if r.returncode != 0:
+        return None
+    return set(re.findall(r"S-1-15-2(?:-\d+){7}", r.stdout or ""))
 
 
 def _record(sd):
@@ -77,20 +81,36 @@ def recorded(sd):
         return set()
 
 
+def _write_record(sd, sids):
+    if not sids:
+        try:
+            os.unlink(_record(sd))
+        except OSError:
+            pass
+        return
+    os.makedirs(sd, exist_ok=True)
+    tmp = _record(sd) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"added": sorted(sids)}, fh)
+    os.replace(tmp, _record(sd))
+
+
 def status(sd):
-    """'allowed' (every Store app can reach Bypass), 'partly', 'off', or None (not Windows)."""
+    """{"status": 'allowed' | 'partly' | 'off' | 'unknown', "mine": Bypass added some}, or None
+    (not Windows). 'allowed': every Store app of this user can reach Bypass."""
     if not IS_WINDOWS:
         return None
+    mine = bool(recorded(sd))
     apps = set(appcontainers())
-    if not apps:
-        return "allowed"
-    have = exempted() & apps
-    if have >= apps:
-        return "allowed"
-    return "partly" if recorded(sd) else "off"
+    have = exempted()
+    if have is None:
+        return {"status": "unknown", "mine": mine}
+    if not apps or (have & apps) >= apps:
+        return {"status": "allowed", "mine": mine}
+    return {"status": "partly" if (have & apps) else "off", "mine": mine}
 
 
-def run_elevated(script_path, wait=600):
+def run_elevated(script_path, wait=180):
     """Run a PowerShell script as administrator (Windows asks). Returns the exit code, or
     None if the user said no / it could not start."""
     import ctypes
@@ -117,7 +137,7 @@ def run_elevated(script_path, wait=600):
     if not shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
         return None                                # cancelled at the Windows prompt
     try:
-        k32.WaitForSingleObject(sei.hProcess, wait * 1000)
+        k32.WaitForSingleObject(sei.hProcess, int(wait * 1000))
         code = wintypes.DWORD()
         k32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code))
         return code.value
@@ -143,33 +163,39 @@ def _change(sids, flag, runner=None):
             pass
 
 
-def allow(sd, runner=None, apps=None, already=None):
-    """Exempt every Store app of this user. Returns 'allowed', 'declined' or 'failed'."""
-    apps = set(appcontainers() if apps is None else apps)
-    before = exempted() if already is None else set(already)
+def allow(sd, runner=None, apps=None, already=None, check=None):
+    """Exempt every Store app of this user. Returns 'allowed', 'declined' or 'failed'.
+    Only apps that were not exempted before are added, and only those are recorded."""
+    check = check or exempted
+    apps = {sid for sid in (appcontainers() if apps is None else apps) if _SID.match(sid)}
+    before = check() if already is None else set(already)
+    if before is None:
+        return "failed"             # cannot tell ours from other tools': change nothing
     todo = apps - before
     if not todo:
         return "allowed"
     rc = _change(todo, "-a", runner)
     if rc is None:
         return "declined"
-    added = (exempted() & todo) if already is None else todo
-    os.makedirs(sd, exist_ok=True)
-    with open(_record(sd), "w", encoding="utf-8") as fh:
-        json.dump({"added": sorted(recorded(sd) | added)}, fh)
-    return "allowed" if rc == 0 else "failed"
+    after = check() if already is None else before | todo
+    # What is exempted now and was not before is ours; if that cannot be read, everything we
+    # asked for is recorded (so undo can remove it).
+    added = (after & todo) if after is not None else todo
+    _write_record(sd, recorded(sd) | added)
+    return "allowed" if after is not None and todo <= after else "failed"
 
 
-def undo(sd, runner=None):
-    """Remove the exemptions Bypass added (and only those). 'off', 'declined' or 'failed'."""
+def undo(sd, runner=None, check=None):
+    """Remove the exemptions Bypass added (and only those). 'off', 'nothing' (none recorded),
+    'declined' or 'failed'. The record keeps whatever is still exempted."""
+    check = check or exempted
     mine = recorded(sd)
     if not mine:
-        return "off"
+        return "nothing"
     rc = _change(mine, "-d", runner)
     if rc is None:
         return "declined"
-    try:
-        os.unlink(_record(sd))
-    except OSError:
-        pass
-    return "off" if rc == 0 else "failed"
+    now = check()
+    left = mine if now is None else (mine & now)
+    _write_record(sd, left)
+    return "off" if not left else "failed"

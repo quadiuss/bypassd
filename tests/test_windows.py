@@ -792,7 +792,7 @@ def test_store_apps_allow_records_and_undo_removes_only_ours(tmp_path):
     assert winstore.undo(sd, runner=runner) == "off"
     assert f"-d '-p={a}'" in scripts[1] and c not in scripts[1]
     assert winstore.recorded(sd) == set()
-    assert winstore.undo(sd, runner=runner) == "off" and len(scripts) == 2   # nothing left to undo
+    assert winstore.undo(sd, runner=runner) == "nothing" and len(scripts) == 2   # nothing left to undo
 
 
 def test_store_apps_declined_prompt_changes_nothing(tmp_path):
@@ -809,3 +809,21 @@ def test_store_apps_script_takes_only_real_sids(tmp_path):
                    apps={"S-1-15-2-1-2-3-4-5-6-7": "ok", "S-1-15-2-1'; Remove-Item C:\\ -Recurse; '": "bad"},
                    already=set())
     assert "Remove-Item" not in seen[0]
+
+
+def test_store_apps_bookkeeping_when_windows_cannot_be_read(tmp_path):
+    from bypassd import winstore
+    sd = str(tmp_path)
+    a, b = "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1-2-3-4-5-6-8"
+    # The list of exempted apps cannot be read before: change nothing (can't tell ours apart).
+    assert winstore.allow(sd, runner=lambda p: 0, apps={a: "x"}, check=lambda: None) == "failed"
+    assert winstore.recorded(sd) == set()
+    # It can't be read afterwards: record everything asked for, so undo can remove it.
+    reads = iter([set(), None])
+    assert winstore.allow(sd, runner=lambda p: 0, apps={a: "x", b: "y"}, check=lambda: next(reads)) == "failed"
+    assert winstore.recorded(sd) == {a, b}
+    # Undo that removed only one: the other stays recorded.
+    assert winstore.undo(sd, runner=lambda p: 0, check=lambda: {b}) == "failed"
+    assert winstore.recorded(sd) == {b}
+    assert winstore.undo(sd, runner=lambda p: 0, check=lambda: set()) == "off"
+    assert winstore.recorded(sd) == set()

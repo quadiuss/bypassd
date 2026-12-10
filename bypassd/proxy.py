@@ -202,10 +202,11 @@ class Proxy:
         known = self.policy.known(name, port)
         remembered_own = False
         own = self.__dict__.setdefault("_own_ca", {})
-        if time.time() - own.get((name, port), 0) < 600:
+        seen_at, seen_via = own.get((name, port), (0, None))
+        if time.time() - seen_at < 600:
             # Every method just showed this site's own CA (this run, last 10 minutes): pass the
-            # app's connection through without racing again. Not stored on disk.
-            plan = [("plain", 0.0, False)]
+            # app's connection through the same way without racing again. Not stored on disk.
+            plan = [(seen_via, 0.0, False)]
             known, remembered_own = None, True
         elif known:
             # Re-check the certificate alongside the app's connection once a day, in case the
@@ -239,7 +240,12 @@ class Proxy:
             d = self.policy.fallback(name, ip, port)
             self.dispatch(c, d, ip, port, hello, name, name, " (race found nothing)")
             return
-        if known and r.strategy == known["via"]:
+        if known and r.unverified:
+            # The daily re-check found no publicly trusted certificate by any method: forget the
+            # stored method, so the next connection races every method again.
+            how = "raced"
+            self.policy.unlearn(name, port)
+        elif known and r.strategy == known["via"]:
             how = "known"
             if stale:
                 self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
@@ -258,7 +264,7 @@ class Proxy:
             self._recheck_direct(name, port, ip)
         if r.unverified:
             how = "own CA"
-            own[(name, port)] = time.time()
+            own[(name, port)] = (time.time(), r.strategy)
         log(f"{name}:{port} -> {mode} ({how} {r.strategy}, {r.elapsed:.2f}s)"
             + (f" [intercepted: {', '.join(r.verify_failed)}]" if r.verify_failed else ""))
         up = r.sock
