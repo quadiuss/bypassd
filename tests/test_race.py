@@ -131,3 +131,114 @@ def test_sibling_hint_uses_same_domain_or_ip(tmp_path, monkeypatch):
     assert p.sibling_hint("unrelated.example") is None
     monkeypatch.setattr(netid, "current", lambda: "home")
     assert p.sibling_hint("friends.roblox.com") is None              # other network: no hint
+
+
+def test_own_ca_site_is_passed_through(monkeypatch):
+    # Windows Update / Microsoft CDN: their own root, so the certificate fails the public roots
+    # by EVERY method, splits included (a split hides the name: not the network's doing).
+    fake_network(monkeypatch, answers={"plain": True, "head8": True},
+                 verdicts={"plain": "intercepted", "head8": "intercepted"})
+    t0 = time.monotonic()
+    r = racemod.race("1.2.3.4", 443, "tas02.sls.update.microsoft.com", b"\x16hello",
+                     plan=(("plain", 0.0), ("head8", 0.0), ("tcp1", 0.3)), timeout=2)
+    assert r.unverified and r.strategy == "plain" and r.first == TLS_ANSWER
+    assert time.monotonic() - t0 < 1.0             # decided as soon as two checks agree
+
+
+def test_interception_that_a_split_avoids_is_not_passed_through(monkeypatch):
+    fake_network(monkeypatch, answers={"plain": True, "head8": False},
+                 verdicts={"plain": "intercepted", "head8": False})
+    r = racemod.race("1.2.3.4", 443, "dmx.example", b"\x16hello",
+                     plan=(("plain", 0.0), ("head8", 0.0)), timeout=1)
+    assert r is None                               # no proof it is the site's own CA
+
+
+# ---------------------------------------------------------------- HelloRetryRequest (real TLS)
+
+@pytest.fixture
+def hrr_server(tmp_path):
+    """A TLS 1.3 server that only accepts P-256: a client that guessed X25519 first gets a
+    HelloRetryRequest (seen with Microsoft and Akamai servers) and must send a second hello."""
+    import ssl
+    from bypassd import x509lite
+    ca, cak = x509lite.make_ca("test CA", ["test.example"])
+    crt, key = x509lite.make_leaf("hrr.test.example", ca, cak)
+    (tmp_path / "ca.pem").write_text(ca)
+    (tmp_path / "leaf.pem").write_text(crt + key)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(str(tmp_path / "leaf.pem"))
+    sctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    sctx.set_ecdh_curve("prime256v1")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+
+    def one(c):
+        try:
+            t = sctx.wrap_socket(c, server_side=True)
+            t.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            t.close()
+        except OSError:
+            c.close()
+
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    yield srv.getsockname()[1], ssl.create_default_context(cafile=str(tmp_path / "ca.pem"))
+    srv.close()
+
+
+def test_certificate_check_completes_after_hello_retry(hrr_server, monkeypatch):
+    import ssl
+    from bypassd import probe
+    port, cctx = hrr_server
+    # The server really asks for a retry.
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    o = cctx.wrap_bio(inc, out, server_hostname="hrr.test.example")
+    try:
+        o.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+        s.sendall(out.read())
+        assert probe.is_hello_retry(s.recv(65536))
+    monkeypatch.setattr(probe, "_VERIFY_CTX", cctx)
+    for st in ("plain", "head8", "tcp1"):
+        assert probe.verified_tls("127.0.0.1", "hrr.test.example", st, timeout=3, port=port) is True, st
+
+
+def test_second_hello_is_split_too(monkeypatch):
+    from bypassd import probe
+    split_calls = []
+    monkeypatch.setattr(probe, "send_split", lambda s, rec, host, st: (split_calls.append(rec), s.sendall(rec)))
+    ccs = b"\x14\x03\x03\x00\x01\x01"
+    hello = b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00"
+    app, app_peer = socket.socketpair()
+    up, up_peer = socket.socketpair()
+    app_peer.sendall(ccs + hello[:7])                # arrives in pieces
+    threading.Timer(0.1, lambda: app_peer.sendall(hello[7:] + b"\x17rest")).start()
+    assert probe.resend_split_hello(app, up, "x.example", "head8") is True
+    assert split_calls == [hello]
+    up.settimeout(1)
+    got = b""
+    while len(got) < len(ccs + hello + b"\x17rest"):
+        got += up_peer.recv(100)
+    assert got == ccs + hello + b"\x17rest"
+
+
+def test_send_flight_splits_only_a_client_hello(monkeypatch):
+    from bypassd import probe
+    calls = []
+    monkeypatch.setattr(probe, "send_split", lambda s, rec, host, st: calls.append(rec))
+    a, b = socket.socketpair()
+    finished = b"\x17\x03\x03\x00\x02ab"
+    probe.send_flight(a, finished, "x", "head8")
+    assert calls == [] and b.recv(100) == finished
+    hello = b"\x16\x03\x03\x00\x02\x01\x00"
+    probe.send_flight(a, b"\x14\x03\x03\x00\x01\x01" + hello, "x", "head8")
+    assert calls == [hello]

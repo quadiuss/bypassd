@@ -140,6 +140,93 @@ def send_split(sock, hello, host, strategy):
             time.sleep(gap_for(strategy))
 
 
+# A server that does not support the key exchange the client guessed answers the first
+# ClientHello with a HelloRetryRequest: a ServerHello whose random is this fixed value. The
+# client then sends a second ClientHello, which names the site again.
+HRR_RANDOM = bytes.fromhex("CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C")
+
+
+def is_hello_retry(data):
+    """True if `data` starts with a HelloRetryRequest record."""
+    return len(data) >= 43 and data[0] == 22 and data[5] == 2 and data[11:43] == HRR_RANDOM
+
+
+def _is_client_hello_record(rec):
+    return len(rec) > 5 and rec[0] == 22 and rec[5] == 1
+
+
+def send_flight(sock, data, host, strategy):
+    """Send what the TLS library wrote. A ClientHello record in it (the second one, after a
+    HelloRetryRequest) is split like the first; everything else goes as it is."""
+    i = 0
+    while i + 5 <= len(data):
+        end = i + 5 + int.from_bytes(data[i + 3:i + 5], "big")
+        rec = data[i:end]
+        if strategy != "plain" and _is_client_hello_record(rec):
+            if i:
+                sock.sendall(data[:i])
+            send_split(sock, rec, host, strategy)
+            if end < len(data):
+                sock.sendall(data[end:])
+            return
+        i = end
+    sock.sendall(data)
+
+
+def client_handshake(obj, inc, out, raw, host, strategy):
+    """Finish a client handshake over memory buffers. Whatever the TLS library writes is sent
+    after EVERY step: after a HelloRetryRequest it writes a second ClientHello, which must go
+    out before waiting for the server again (otherwise both sides wait until the timeout).
+    True when done, False if the server closed."""
+    while True:
+        try:
+            obj.do_handshake()
+            done = True
+        except ssl.SSLWantReadError:
+            done = False
+        pending = out.read()
+        if pending:
+            send_flight(raw, pending, host, strategy)
+        if done:
+            return True
+        data = raw.recv(65536)
+        if not data:
+            return False
+        inc.write(data)
+
+
+def resend_split_hello(c, up, host, strategy, timeout=10):
+    """The app got a HelloRetryRequest through a split connection: its second ClientHello
+    (often after a ChangeCipherSpec record) names the site too, so it is split as well. Data
+    is passed on record by record until that ClientHello. False if the app closed."""
+    buf = b""
+    c.settimeout(timeout)
+    try:
+        while True:
+            while len(buf) >= 5:
+                end = 5 + int.from_bytes(buf[3:5], "big")
+                if len(buf) < end:
+                    break
+                rec, buf = buf[:end], buf[end:]
+                if _is_client_hello_record(rec):
+                    send_split(up, rec, host, strategy)
+                    if buf:
+                        up.sendall(buf)
+                    return True
+                up.sendall(rec)
+            if buf and buf[0] not in (20, 21, 22, 23):
+                up.sendall(buf)         # not TLS records: nothing to split
+                return True
+            d = c.recv(65536)
+            if not d:
+                if buf:
+                    up.sendall(buf)
+                return False
+            buf += d
+    finally:
+        c.settimeout(None)
+
+
 _VERIFY_CTX = None
 _VERIFY_LOCK = threading.Lock()
 
@@ -223,18 +310,7 @@ def verified_tls(ip, host, strategy="plain", timeout=6, port=443):
         except ssl.SSLWantReadError:
             pass
         send_split(raw, out.read(), host, strategy)
-        while True:
-            try:
-                obj.do_handshake()
-                return True
-            except ssl.SSLWantReadError:
-                data = raw.recv(65536)
-                if not data:
-                    return False
-                inc.write(data)
-                pending = out.read()
-                if pending:
-                    raw.sendall(pending)
+        return client_handshake(obj, inc, out, raw, host, strategy)
     except ssl.SSLCertVerificationError:
         return "intercepted"
     except (OSError, ssl.SSLError):
@@ -269,18 +345,8 @@ def verified_http(ip, host, path="/", strategy="plain", timeout=6, any_status=Fa
             pass
         hello = out.read()
         send_split(raw, hello, host, strategy)
-        while True:
-            try:
-                obj.do_handshake()
-                break
-            except ssl.SSLWantReadError:
-                data = raw.recv(65536)
-                if not data:
-                    return False
-                inc.write(data)
-                pending = out.read()
-                if pending:
-                    raw.sendall(pending)
+        if not client_handshake(obj, inc, out, raw, host, strategy):
+            return False
         obj.write(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: bypassd-probe\r\n"
                   "Connection: close\r\n\r\n".encode())
         raw.sendall(out.read())

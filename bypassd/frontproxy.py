@@ -10,6 +10,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 from .proxy import Proxy, dial, is_sinkhole, log, pipe
 
@@ -23,12 +24,22 @@ def resolve(host, port):
         return host
     except ValueError:
         pass
-    for fam in (socket.AF_INET, socket.AF_INET6):
-        try:
-            return socket.getaddrinfo(host, port, fam, socket.SOCK_STREAM)[0][4][0]
-        except OSError:
-            continue
+    for attempt in range(2):
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            try:
+                ip = socket.getaddrinfo(host, port, fam, socket.SOCK_STREAM)[0][4][0]
+                _RESOLVED[host] = ip
+                return ip
+            except OSError:
+                continue
+        if attempt == 0:
+            time.sleep(0.4)             # a DNS hiccup (seen on Windows: many names at once)
+    if host in _RESOLVED:
+        return _RESOLVED[host]          # the last address that worked, rather than failing
     raise OSError(f"cannot resolve {host}")
+
+
+_RESOLVED = {}
 
 
 def _recv_exact(c, n):

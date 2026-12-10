@@ -20,7 +20,8 @@ from . import sni as sniparse
 from .ca import LeafIssuer
 from .policy import Decision, Policy, load_config, match_rule
 from .race import DEFAULT_PLAN, race
-from .probe import SPLIT_STRATEGIES, _mark, cert_matches, relay_context
+from .probe import (SPLIT_STRATEGIES, _mark, cert_matches, is_hello_retry, relay_context,
+                    resend_split_hello)
 from .socks5 import connect as socks_connect
 
 SO_ORIGINAL_DST = 80          # SOL_IP
@@ -237,11 +238,15 @@ class Proxy:
                 self.policy.failed(name, port)
             self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
         mode = "passthrough" if r.strategy == "plain" else "split"
+        if r.unverified:
+            how = "own CA"
         log(f"{name}:{port} -> {mode} ({how} {r.strategy}, {r.elapsed:.2f}s)"
             + (f" [intercepted: {', '.join(r.verify_failed)}]" if r.verify_failed else ""))
         up = r.sock
         try:
             c.sendall(r.first)
+            if r.strategy != "plain" and is_hello_retry(r.first):
+                resend_split_hello(c, up, name, r.strategy)
             t = threading.Thread(target=pipe, args=(up, c), daemon=True)
             t.start()
             pipe(c, up)
@@ -290,6 +295,8 @@ class Proxy:
             self.policy.remember_split(host, port, ip, used)
         up.settimeout(None)
         c.sendall(first)
+        if is_hello_retry(first):
+            resend_split_hello(c, up, sni or host, used)
         t = threading.Thread(target=pipe, args=(up, c), daemon=True)
         t.start()
         pipe(c, up)

@@ -30,15 +30,35 @@ DEFAULT_PLAN = (("plain", 0.0), ("head8", 0.0), ("tls1", 0.15), ("tcp1", 0.15),
 
 
 class RaceResult:
-    def __init__(self, strategy, sock, first, elapsed, verify_failed):
+    def __init__(self, strategy, sock, first, elapsed, verify_failed, unverified=False):
         self.strategy, self.sock, self.first, self.elapsed = strategy, sock, first, elapsed
         self.verify_failed = verify_failed   # strategies whose certificate check failed
+        # True: no certificate passed the public roots by ANY method, splits included. A
+        # network intercepts by reading the name, which a split hides; so the site uses its
+        # own CA (Windows Update, Microsoft services, some game launchers). The app's own
+        # connection is passed through untouched and the app checks the certificate itself.
+        self.unverified = unverified
 
 
 def _looks_like_tls_answer(data):
     # A TLS record: handshake (22) or alert (21), version 3.x. Anything else (an HTTP block page,
     # garbage) is not the real server's answer.
     return len(data) >= 5 and data[0] in (21, 22) and data[1] == 3
+
+
+def _own_ca_fallback(plan, app, bad, intercepted):
+    """The strategy whose app leg to pass through when the certificate check failed on the
+    certificate itself both for the direct method and for a split (which hides the name, so
+    the network cannot be choosing the certificate). Direct first. Else None."""
+    tried = [p[0] for p in plan]
+    if "plain" not in intercepted:
+        return None
+    if not any(st in intercepted for st in tried if st != "plain"):
+        return None
+    for st in tried:
+        if st in app:
+            return st
+    return None
 
 
 def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log=None):
@@ -67,8 +87,9 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
     def finished(strategy):
         # caller holds the lock: this strategy cannot win any more
         pending.discard(strategy)
-        if not pending and state["winner"] is None:
-            done.set()
+        if state["winner"] is None and (not pending or (
+                hello is not None and _own_ca_fallback(plan, app, bad, intercepted))):
+            done.set()      # nothing left to wait for, or enough to know it is the site's own CA
 
     def app_leg(strategy, delay):
         if hello is None or done.wait(delay):
@@ -94,6 +115,8 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
             if first and _looks_like_tls_answer(first):
                 app[strategy] = (s, first)
                 maybe_win(strategy)
+                if state["winner"] is None and _own_ca_fallback(plan, app, bad, intercepted):
+                    done.set()
             else:
                 finished(strategy)
 
@@ -122,6 +145,8 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
         winner = state["winner"]
         done.set()                                  # stop legs that have not started
         keep = app[winner][0] if winner in app else None
+        if not winner and hello is not None and _own_ca_fallback(plan, app, bad, intercepted):
+            keep = app[_own_ca_fallback(plan, app, bad, intercepted)][0]
         for s in socks:
             if s is not keep:
                 try:
@@ -129,6 +154,21 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
                 except OSError:
                     pass
     elapsed = time.monotonic() - t0
+    if not winner and hello is not None:
+        unverified = _own_ca_fallback(plan, app, bad, intercepted)
+        if unverified:
+            sock, first = app[unverified]
+            for s in socks:
+                if s is not sock:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            sock.settimeout(None)
+            if log:
+                log(f"{host}:{port} certificate not from a public root by any method "
+                    f"(the site's own CA): passed through, the app checks it")
+            return RaceResult(unverified, sock, first, elapsed, sorted(intercepted), unverified=True)
     if not winner:
         if log:
             log(f"{host}:{port} race: no method worked in {elapsed:.2f}s"
