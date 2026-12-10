@@ -443,6 +443,9 @@ class Manager:
             sys_new = spec.get("scope") == "system" or spec.get("hold")
             sys_old = s.spec.get("scope") == "system" or s.spec.get("hold")
             if sys_new and sys_old:
+                if spec.get("hold"):
+                    return (f"While {s.spec.get('name')} runs through Bypass, every app that follows "
+                            "the Windows proxy setting already uses Bypass.")
                 return (f"{s.spec.get('name')} is already using the Windows proxy setting. Only one "
                         "session at a time can use it: stop that one first.")
         return None

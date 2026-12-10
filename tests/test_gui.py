@@ -541,3 +541,24 @@ def test_icon_png_encoding():
     assert rows[0][3] == 0 and rows[0][7] == 255
     png = icons.png(rows, 2, 2)
     assert png.startswith(b"\x89PNG") and b"IEND" in png
+
+
+def test_under_all_apps_a_windows_proxy_app_just_opens(server, tmp_path, monkeypatch):
+    a, port, token, _ = server
+    hold = type("H", (), {"spec": {"hold": True, "name": "All apps"}})()
+    a.manager.running = lambda: [hold]
+    a.already_open = lambda key: None
+    opened = []
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: opened.append(cmd))
+    monkeypatch.setattr(winlaunch, "resolve_cmd", lambda cmd: list(cmd))
+    prog = tmp_path / ("steam.exe" if IS_WINDOWS else "steam")
+    prog.write_text("x")
+    prog.chmod(0o755)
+    monkeypatch.setattr("bypassd.gui.catalog.describe", lambda name, path, force=False:
+                        {"scope": "system", "scope_text": "uses the Windows proxy setting"})
+    a.prefs.allow_system(catalog.app_key(str(prog)))
+    try:
+        r = json.loads(_req(port, "/api/start", token=token, body={"path": str(prog)})[1])
+    finally:
+        del a.manager.running                       # the real sessions again, for the teardown
+    assert r["launched"] and opened == [[str(prog)]]

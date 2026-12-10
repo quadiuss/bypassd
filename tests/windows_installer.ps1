@@ -207,7 +207,7 @@ if ($r.error) { Fail "start Edge: $($r.error)" }
 $sid = $r.session
 $s = Wait-For 'Edge connected through Bypass' { $x = Session $sid; if ($x.state.level -in 'connected', 'alternative') { $x } } 90
 Write-Host "  Edge: $($s.state.label), mode $($s.mode), $(($s.counts | ConvertTo-Json -Compress))"
-if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\gui-window' -and $_.CommandLine -match '--app=' })) {
+if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' -and $_.CommandLine -match '--app=' })) {
     Fail "restarting the user's Edge closed Bypass's own window"
 }
 Start-Sleep 4

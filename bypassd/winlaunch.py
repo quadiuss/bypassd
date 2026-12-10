@@ -201,6 +201,24 @@ def app_key(exe_path):
     return exe
 
 
+def pe_subsystem(path):
+    """2 for a Windows GUI program, 3 for a console program (from the .exe header), or None.
+    GUI programs mostly follow the Windows proxy setting (WinINet, WinHTTP with system
+    settings, Chromium, Electron, .NET); console tools read the proxy variables."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if head[:2] != b"MZ" or len(head) < 64:
+        return None
+    pe = int.from_bytes(head[0x3C:0x40], "little")
+    # PE signature, 20-byte file header, then the optional header; Subsystem is at +68 there
+    if pe + 24 + 70 > len(head) or head[pe:pe + 4] != b"PE\0\0":
+        return None
+    return int.from_bytes(head[pe + 24 + 68:pe + 24 + 70], "little")
+
+
 def capture_mode(exe_path, force_system=False):
     exe = app_key(exe_path)
     if force_system:
@@ -401,8 +419,50 @@ def _taskkill(args, run=subprocess.run):
         pass
 
 
+class Descendants:
+    """The processes a program starts, followed while it runs. Launchers (Discord's
+    Update.exe, Epic, Riot, Battle.net and many installers) start the real program and exit:
+    the session then stays on while any program they started still runs."""
+
+    def __init__(self, root_pid, snapshot=None, alive=None):
+        self.root = root_pid
+        self.pids = set()
+        self.snapshot = snapshot or processes
+        self.alive = alive or pid_alive
+
+    def update(self):
+        procs = self.snapshot()
+        if not procs:
+            return
+        known = {self.root} | self.pids
+        grew = True
+        while grew:
+            grew = False
+            for pid, ppid, _name in procs:
+                if ppid in known and pid not in known:
+                    known.add(pid)
+                    self.pids.add(pid)
+                    grew = True
+
+    def running(self):
+        self.pids = {p for p in self.pids if self.alive(p)}
+        return sorted(self.pids)
+
+
+def wait_descendants(desc, stop=None, sleep=time.sleep):
+    """After the launcher exited: wait while a program it started runs (and keep following
+    what those start). False if `stop()` asked to end early."""
+    while True:
+        if stop and stop():
+            return False
+        desc.update()
+        if not desc.running():
+            return True
+        sleep(1)
+
+
 def close_app(cmd0, child, is_running=None, sleep=time.sleep, timeout=15, kill=_taskkill,
-              steam_shutdown=None):
+              steam_shutdown=None, extra=()):
     """Stop button: ask the program this run started to close, as its own window's close
     button would (Steam: as Steam menu > Exit). Only the run's own process tree, and for a
     launcher the program it handed over to, is touched. Forced only after `timeout` seconds.
@@ -413,11 +473,16 @@ def close_app(cmd0, child, is_running=None, sleep=time.sleep, timeout=15, kill=_
         left = (steam_shutdown or shutdown_steam)(cmd0, is_running=is_running, sleep=sleep, timeout=60)
         return "left" if left else "closed"
     images = [i for i in WATCH.get(exe, []) if i.lower() != exe]
-    alive = lambda: (child is not None and child.poll() is None) or any(is_running(i) for i in images)  # noqa: E731
+    extra = list(extra)                 # programs a launcher started (see Descendants)
+    extra_alive = lambda: [p for p in extra if pid_alive(p)]   # noqa: E731
+    alive = lambda: ((child is not None and child.poll() is None) or any(is_running(i) for i in images)  # noqa: E731
+                     or bool(extra_alive()))
     if child is not None and child.poll() is None:
         kill(["/PID", str(child.pid), "/T"])
     for img in images:
         kill(["/IM", img])
+    for p in extra_alive():
+        kill(["/PID", str(p), "/T"])
     for _ in range(int(timeout)):
         if not alive():
             return "closed"
@@ -426,6 +491,8 @@ def close_app(cmd0, child, is_running=None, sleep=time.sleep, timeout=15, kill=_
         kill(["/F", "/T", "/PID", str(child.pid)])
     for img in images:
         kill(["/F", "/IM", img])
+    for p in extra_alive():
+        kill(["/F", "/T", "/PID", str(p)])
     return "forced"
 
 
@@ -890,7 +957,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         cmd = cmd + [f"--proxy-server=socks5://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
-    close_handle = snap = child = None
+    close_handle = snap = child = desc = None
     try:
         if mode == "system":
             for note in sysproxy.notes():
@@ -920,8 +987,13 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                  "stderr": subprocess.DEVNULL} if link.active else {}
         child = subprocess.Popen(cmd, env=env, **quiet)
         link.update(phase="running", app_pid=child.pid)
+        desc = Descendants(child.pid) if IS_WINDOWS else None
+        ticks = 0
         while child.poll() is None and not link.stop_requested():
             time.sleep(0.5)
+            ticks += 1
+            if desc is not None and ticks % 2 == 0:
+                desc.update()           # what it starts, for a launcher that exits early
         if link.stop_requested():
             raise KeyboardInterrupt
         rc = child.returncode
@@ -930,11 +1002,18 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             # The launcher handed over to the real program: stay up while it runs.
             if not wait_handoff(images, stop=link.stop_requested):
                 raise KeyboardInterrupt
+        elif desc is not None:
+            desc.update()
+            if desc.running():
+                print(f"bypass: {name} handed over to the program it started; staying on while it runs.",
+                      file=sys.stderr)
+                if not wait_descendants(desc, stop=link.stop_requested):
+                    raise KeyboardInterrupt
     except KeyboardInterrupt:
         if link.stop_requested() and not hold:
             link.update(phase="stopping")
             print(f"bypass: stop requested: asking {name} to close...", file=sys.stderr)
-            how = close_app(cmd[0], child)
+            how = close_app(cmd[0], child, extra=desc.running() if desc is not None else ())
             link.update(app_closed=how)
             if how == "left":
                 print(f"bypass: {name} did not exit; it stays open without bypass.", file=sys.stderr)

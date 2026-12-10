@@ -43,11 +43,19 @@ SCOPE_TEXT = {
 }
 
 
+def gui_program(path):
+    """A Windows GUI program bypass has no special knowledge of: it is started with the
+    Windows proxy setting (--system), which such programs follow; the proxy variables used
+    for unknown programs reach only console tools."""
+    return (IS_WINDOWS and winlaunch.capture_mode(path) == "env"
+            and winlaunch.pe_subsystem(path) == 2)
+
+
 def scope_of(path, force_system=False):
     """('app' | 'system', text key) for a program path."""
     if not IS_WINDOWS:
         return "app", "namespace"
-    mode = winlaunch.capture_mode(path, force_system)
+    mode = winlaunch.capture_mode(path, force_system or gui_program(path))
     if mode == "system":
         return "system", "system"
     return "app", "app" if mode == "flag" else "env"

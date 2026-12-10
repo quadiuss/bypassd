@@ -192,8 +192,11 @@ class App:
             "version": __version__, "platform": "windows" if IS_WINDOWS else sys.platform,
             "sessions": sessions,
             "apps": self.tiles(sessions),
-            "all_apps": ({"available": True, "session": next((s["id"] for s in sessions
-                                                                if s["hold"] and s["phase"] != "done"), None)}
+            "all_apps": ({"available": True,
+                          "session": next((s["id"] for s in sessions if s["hold"] and s["phase"] != "done"), None),
+                          # a single app that uses the Windows proxy setting turns it on for all
+                          "via": next((s["name"] for s in sessions if not s["hold"] and s["phase"] != "done"
+                                       and s["scope"] == "system"), None)}
                          if self.windows_like() else {"available": False}),
             "nav": self.nav,
             "prefs": {k: p[k] for k in ("theme", "remember_recent", "tor", "first_run_done")},
@@ -250,13 +253,17 @@ class App:
             # Windows proxy setting by themselves. "scope" is what the user is told either way.
             spec = {"name": name, "app_id": known["id"] if known else None, "path": path,
                     "cmd": cmd + args, "args": args, "key": catalog.app_key(path),
-                    "system": use_system, "scope": info["scope"]}
+                    "system": use_system or (not known and catalog.gui_program(path)),
+                    "scope": info["scope"]}
         is_system = spec.get("hold") or spec.get("scope") == "system"
         if is_system and not b.get("consent") and spec["key"] not in self.prefs["system_ok"]:
             return {"need_consent": True, "name": spec["name"], "scope_text": scope_text,
                     "key": spec["key"]}
         if is_system and b.get("remember"):
             self.prefs.allow_system(spec["key"])
+        hold = next((x for x in self.manager.running() if x.spec.get("hold")), None)
+        if hold and is_system and not spec.get("hold"):
+            return self.open_under_all_apps(spec)
         if b.get("restart"):
             spec["restart"] = True
         elif not spec.get("hold"):
@@ -279,6 +286,22 @@ class App:
             self._pending_recent[s.id] = {"name": spec["name"], "app_id": spec.get("app_id"),
                                           "path": spec.get("path"), "args": b.get("args") or ""}
         return {"session": s.id}
+
+    def open_under_all_apps(self, spec):
+        """All apps is on: the Windows proxy setting already points at Bypass, so an app that
+        follows it only needs to be opened."""
+        if self.already_open(spec["key"]):
+            return {"error": f"{spec['name']} is already open. It uses Bypass through All apps; if it "
+                             "was open before All apps was turned on, close it and open it again."}
+        import subprocess
+        try:
+            cmd = winlaunch.resolve_cmd(spec["cmd"])
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=0x00000008 if IS_WINDOWS else 0)
+        except (OSError, SystemExit) as e:
+            return {"error": f"{spec['name']} couldn't be opened ({e})."}
+        self.note("info", f"Opened {spec['name']}; it uses Bypass through All apps.")
+        return {"launched": True, "note": f"{spec['name']} opened. It uses Bypass through All apps."}
 
     def already_open(self, key):
         """Why this app must be restarted to use Bypass (it is open already), or None."""

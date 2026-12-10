@@ -172,6 +172,7 @@ async function startApp(tile, more) {
         continue;
       }
       if (r.error) toast(r.error, "error");
+      if (r.launched) toast(r.note);
       if (r.session) ui.open.delete(r.session);
       return;
     }
@@ -411,8 +412,10 @@ function renderAll_apps() {
     h("div", { class: "card allapps" },
       appIcon({ id: "everything" }),
       h("div", { class: "grow" }, h("div", { style: "font-weight:600" }, "All apps"),
-        h("div", { class: "desc" }, "Turns on the Windows proxy setting, so every app that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself.")),
-      toggle(!!live, (on) => {
+        h("div", { class: "desc" }, a.via && !live
+          ? `On while ${a.via} runs: it uses the Windows proxy setting, which other apps follow too.`
+          : "Turns on the Windows proxy setting, so every app that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself.")),
+      a.via && !live ? toggle(true, () => {}, { label: "All apps", disabled: true }) : toggle(!!live, (on) => {
         if (on) startApp({ id: "everything", name: "All apps" });
         else act("stop", { id: a.session });
       }, { label: "All apps", disabled: ui.starting.has("everything") || (live && live.state.label === "Stopping") }))]);

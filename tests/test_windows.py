@@ -639,6 +639,7 @@ def test_frontproxy_retries_only_safe_requests_on_closed_upstream(tmp_path):
 
 def test_refused_run_leaves_no_run_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(winlaunch, "running", lambda image: True)       # Steam already open
+    monkeypatch.setattr(winlaunch, "other_instances", lambda image: [1234])
     with pytest.raises(SystemExit) as e:
         winlaunch.run([r"C:\Steam\steam.exe"], {"rules": []}, sd=str(tmp_path), reg=FakeReg(USER_SETTING))
     assert "bypass --restart steam" in str(e.value)
@@ -698,3 +699,62 @@ def test_close_instances_graceful_then_forced():
                                      sleep=lambda s: None, timeout=2)
     assert left == []
     assert ["/PID", "20"] in kills and ["/F", "/PID", "20"] in kills
+
+
+def _pe(subsystem):
+    pe = 0x80
+    head = bytearray(512)
+    head[:2] = b"MZ"
+    head[0x3C:0x40] = pe.to_bytes(4, "little")
+    head[pe:pe + 4] = b"PE\0\0"
+    head[pe + 24 + 68:pe + 24 + 70] = subsystem.to_bytes(2, "little")
+    return bytes(head)
+
+
+def test_pe_subsystem_tells_gui_from_console(tmp_path):
+    for sub in (2, 3):
+        f = tmp_path / f"p{sub}.exe"
+        f.write_bytes(_pe(sub))
+        assert winlaunch.pe_subsystem(str(f)) == sub
+    (tmp_path / "x.exe").write_text("not a program")
+    assert winlaunch.pe_subsystem(str(tmp_path / "x.exe")) is None
+    assert winlaunch.pe_subsystem(str(tmp_path / "missing.exe")) is None
+
+
+def test_launcher_handoff_follows_the_programs_it_started():
+    # Update.exe (10) starts Discord.exe (11), which starts a helper (12); then Update.exe exits.
+    snaps = [[(10, 1, "Update.exe"), (11, 10, "Discord.exe")],
+             [(11, 10, "Discord.exe"), (12, 11, "Discord.exe")],
+             [(12, 11, "Discord.exe")]]
+    alive = {11, 12}
+    d = winlaunch.Descendants(10, snapshot=lambda: snaps[0], alive=lambda p: p in alive)
+    d.update()
+    assert d.running() == [11]
+    d.snapshot = lambda: snaps[1]
+    d.update()
+    assert d.running() == [11, 12]
+    ticks = []
+
+    def sleep(_s):
+        ticks.append(1)
+        if len(ticks) == 2:
+            alive.discard(11)
+        if len(ticks) == 3:
+            alive.discard(12)
+    d.snapshot = lambda: snaps[2]
+    assert winlaunch.wait_descendants(d, sleep=sleep) is True and len(ticks) == 3
+    assert winlaunch.wait_descendants(winlaunch.Descendants(5, snapshot=lambda: [], alive=lambda p: True),
+                                      stop=lambda: True) is False
+
+
+def test_close_app_also_closes_what_a_launcher_started(monkeypatch):
+    kills = []
+    alive = {11}
+    monkeypatch.setattr(winlaunch, "pid_alive", lambda p: p in alive)
+
+    def kill(args):
+        kills.append(args)
+        alive.discard(11)
+    r = winlaunch.close_app(r"C:\x\Update.exe", None, is_running=lambda i: False, sleep=lambda s: None,
+                            kill=kill, extra=[11])
+    assert r == "closed" and ["/PID", "11", "/T"] in kills
