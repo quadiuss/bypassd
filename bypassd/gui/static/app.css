@@ -329,3 +329,8 @@ details.more .inner { margin-top: 10px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001s !important; transition-duration: .001s !important; }
 }
+
+/* small helpers (the page's security policy allows no inline styles) */
+.row.tight { gap: 7px; }
+.strong { font-weight: 600; }
+.mono.path { margin-top: 12px; word-break: break-all; color: var(--text-3); }

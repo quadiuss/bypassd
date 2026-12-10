@@ -215,7 +215,7 @@ async function tileOptions(t) {
   const v = await dialog({
     title: t.name,
     body: [h("div", { class: "scope " + (t.scope === "system" ? "system" : "app") }, icon(t.scope === "system" ? "alert" : "shield"), h("div", {}, t.scope_text)),
-      t.path ? h("p", { class: "small mono", style: "margin-top:12px;word-break:break-all;color:var(--text-3)" }, t.path) : null,
+      t.path ? h("p", { class: "small mono path" }, t.path) : null,
       h("div", { class: "field" }, h("label", { for: "opt-args" }, "Extra options for " + t.name + " (optional)"), args),
       canSystem ? h("label", { class: "check" }, sys, h("span", {}, "Use the Windows proxy setting", h("br"),
         h("span", { class: "muted small" }, "For apps that stay offline the normal way. Other apps may use Bypass too while it runs."))) : null],
@@ -343,7 +343,7 @@ function runRow(s) {
     h("div", { class: "run-head" },
       appIcon(sessionTile(s)),
       h("div", { class: "grow" },
-        h("div", { class: "row", style: "gap:8px" }, h("span", { class: "title ellipsis" }, s.hold ? "All apps" : s.name),
+        h("div", { class: "row tight" }, h("span", { class: "title ellipsis" }, s.hold ? "All apps" : s.name),
           !done && s.scope === "system" ? h("span", { class: "tag system" }, "Windows proxy") : null),
         h("div", { class: "status lv-" + st.level }, h("span", { class: "dot" }), h("b", {}, st.label),
           h("span", { class: "muted summary" }, summaryText(s)))),
@@ -436,7 +436,7 @@ function renderAll_apps() {
     h("div", { class: "head" }, h("h2", {}, "Everything else")),
     h("div", { class: "card allapps" },
       appIcon({ id: "everything" }),
-      h("div", { class: "grow" }, h("div", { style: "font-weight:600" }, "All apps"),
+      h("div", { class: "grow" }, h("div", { class: "strong" }, "All apps"),
         h("div", { class: "desc" }, a.via && !live
           ? `On while ${a.via} runs: it uses the Windows proxy setting, which other apps follow too.`
           : "Turns on the Windows proxy setting, so every app that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself.")),
@@ -507,7 +507,7 @@ function renderSettings() {
         allowed ? "Allowed: Store apps (Store, Xbox, Mail, Netflix...) can use Bypass when All apps is on."
           : st === "partly" ? "Some Store apps are allowed; newer ones aren't yet. Allow them too, or undo what Bypass allowed."
             : "Windows keeps Store apps from reaching programs on this PC, so with All apps on they go offline. Allowing them needs administrator permission once.",
-        buttons.length ? h("div", { class: "row", style: "gap:6px" }, buttons) : h("span", { class: "tag" }, "Allowed")));
+        buttons.length ? h("div", { class: "row tight" }, buttons) : h("span", { class: "tag" }, "Allowed")));
     }
     conn.push(h("div", { class: "setting" }, h("details", { class: "more grow" }, h("summary", {}, "How Bypass connects"),
       h("div", { class: "inner methods" },
