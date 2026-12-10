@@ -141,18 +141,19 @@ The version comes from `pyproject.toml` (also set it in `bypassd/__init__.py`).
 
 ## Not verified yet
 
-These need a real PC (or a person clicking) and have not been run:
+Tested in CI on Windows (Server 2025): install, Start menu and Settings > Apps entries, the app
+window, Chrome/Edge/Firefox tiles with their icons, Edge restarted through Bypass while the user's
+Edge and the Bypass window were open, an app-only session, All apps (consent, setting set and
+restored exactly), a killed session and Restore, a broken program, Microsoft Store apps allowed
+and undone (43 apps), the report, upgrade, uninstall, reinstall.
 
-- Steam, Roblox, Bloxstrap and Ubisoft Connect started **from the app** on a real PC, and on
-  the campus network (the command line paths they use are tested in CI and on campus; the
-  app adds nothing between them).
-- The **Browse…** file dialog (Windows' own Open dialog, through `comdlg32`).
-- The **Ubisoft relay switch** in Settings, which shows Windows' certificate confirmation
-  dialog (the relay itself is tested in CI with the machine store).
-- **Closing the window while apps run**: the "Leave site?" warning, then the apps stopping.
-  The detection logic is unit-tested; the CI test closes the app through `--quit`.
-- **Open Bypass when I sign in** and **Start Steam through Bypass when I sign in** from the
-  app (both write the same registry entries the unit tests check).
-- Tor fallback from the app (no `tor.exe` on the CI machines).
-- Windows on ARM, Windows 10 (CI runs Windows Server 2025; the installer requires Windows 10+).
-- SmartScreen's reaction to the unsigned installer on a normal PC.
+Still needs a real PC (or a person clicking):
+
+- Steam, Roblox, Bloxstrap and Ubisoft Connect started from the app on a real PC, and on the
+  campus network.
+- Launchers that hand over (Discord's Update.exe, Epic, Riot, Battle.net): the process following
+  is unit-tested, not run against those programs.
+- Microsoft Store apps actually working while All apps is on (the exemption itself is tested).
+- The Browse... dialog, the Ubisoft fix switch (Windows' certificate prompt), closing the window
+  while apps run, the sign-in switches, Tor fallback.
+- Windows 10 and Windows on ARM; SmartScreen's reaction to the unsigned installer.

@@ -31,7 +31,7 @@ from a friend). Pass them around however you like: WhatsApp, Drive, USB.
 
 | System | File | Install |
 |---|---|---|
-| **Windows** (recommended) | `Bypass-Setup-0.7.0.exe` (installer, Python included) | Double-click it. Then open **Bypass** from the Start menu |
+| **Windows** (recommended) | `Bypass-Setup-<version>.exe` (installer, Python included) | Double-click it. Then open **Bypass** from the Start menu |
 | **Windows** (portable) | `bypass-windows.zip` (11 MB, Python included) | Unzip; **Open Bypass.cmd** runs the app from the folder, **Install.cmd** installs it with the `bypass` command |
 | **Linux** | `bypass-linux.pyz` (130 KB, one file) | `python3 bypass-linux.pyz install` |
 
@@ -134,11 +134,11 @@ Pick one:
 
 ```bash
 pipx install bypassd                 # from PyPI (once published)
-pipx install ./bypassd-0.7.0-py3-none-any.whl
+pipx install ./bypassd-0.8.0-py3-none-any.whl
 ```
 
 ```bash
-tar xf bypassd-0.7.0.tar.gz && cd bypassd-0.7.0 && ./install.sh
+tar xf bypassd-0.8.0.tar.gz && cd bypassd-0.8.0 && ./install.sh
 ```
 
 On Arch-based systems, the `PKGBUILD` in [release/](release/PKGBUILD) installs it system-wide.
