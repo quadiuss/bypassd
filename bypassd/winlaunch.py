@@ -329,6 +329,34 @@ def command_line(pid):
         k32.CloseHandle(wintypes.HANDLE(h))
 
 
+def process_created(pid):
+    """When a process was created (a FILETIME number), or None. With the PID it identifies a
+    process for sure: Windows reuses PIDs, never the pair."""
+    if not IS_WINDOWS:
+        return None
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+        if not k32.GetProcessTimes(wintypes.HANDLE(h), ctypes.byref(c), ctypes.byref(e),
+                                   ctypes.byref(k), ctypes.byref(u)):
+            return None
+        return (c.dwHighDateTime << 32) | c.dwLowDateTime
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
+
+
+# Programs that are never "part of" another app's session, even when it started them (a
+# link opened in the browser, a folder in Explorer): never followed, never closed by Stop.
+INDEPENDENT = CHROMIUM | {"firefox.exe", "zen.exe", "librewolf.exe", "floorp.exe", "waterfox.exe",
+                          "explorer.exe", "steam.exe", "steamwebhelper.exe", "conhost.exe",
+                          "werfault.exe", "openwith.exe"}
+
+
 def other_instances(image, procs=None, cmdline=None):
     """PIDs of `image` that belong to the user, not to the Bypass app's own window (whose
     browser processes, and their children, are left out). Falls back to tasklist."""
@@ -363,7 +391,7 @@ def close_instances(image, find=None, kill=None, sleep=time.sleep, timeout=10):
         if not pids:
             return []
         sleep(1)
-    for p in pids:
+    for p in find():                    # a fresh list: never a PID that already exited
         kill(["/F", "/PID", str(p)])
     for _ in range(5):
         pids = find()
@@ -424,28 +452,35 @@ class Descendants:
     Update.exe, Epic, Riot, Battle.net and many installers) start the real program and exit:
     the session then stays on while any program they started still runs."""
 
-    def __init__(self, root_pid, snapshot=None, alive=None):
+    def __init__(self, root_pid, snapshot=None, created=None):
         self.root = root_pid
-        self.pids = set()
         self.snapshot = snapshot or processes
-        self.alive = alive or pid_alive
+        self.created = created or process_created
+        self.root_created = self.created(root_pid)       # taken while the root still runs
+        self.pids = {}                                    # pid -> creation time
 
     def update(self):
         procs = self.snapshot()
-        if not procs:
+        if not procs or self.root_created is None:
             return
-        known = {self.root} | self.pids
+        known = {self.root: self.root_created, **self.pids}
         grew = True
         while grew:
             grew = False
-            for pid, ppid, _name in procs:
-                if ppid in known and pid not in known:
-                    known.add(pid)
-                    self.pids.add(pid)
-                    grew = True
+            for pid, ppid, name in procs:
+                if ppid not in known or pid in known or name.lower() in INDEPENDENT:
+                    continue
+                ct = self.created(pid)
+                # A child is created after its parent. An older process whose "parent" PID
+                # matches only because Windows reused that number is not ours.
+                if ct is None or ct < known[ppid]:
+                    continue
+                known[pid] = self.pids[pid] = ct
+                grew = True
 
     def running(self):
-        self.pids = {p for p in self.pids if self.alive(p)}
+        """The followed programs still running (the same processes: creation time checked)."""
+        self.pids = {p: ct for p, ct in self.pids.items() if self.created(p) == ct}
         return sorted(self.pids)
 
 
@@ -473,26 +508,27 @@ def close_app(cmd0, child, is_running=None, sleep=time.sleep, timeout=15, kill=_
         left = (steam_shutdown or shutdown_steam)(cmd0, is_running=is_running, sleep=sleep, timeout=60)
         return "left" if left else "closed"
     images = [i for i in WATCH.get(exe, []) if i.lower() != exe]
-    extra = list(extra)                 # programs a launcher started (see Descendants)
-    extra_alive = lambda: [p for p in extra if pid_alive(p)]   # noqa: E731
+    # The program, and what it started (followed by creation time, independent programs such
+    # as a browser it opened left out). No /T: taskkill would include those too.
+    extra = extra if callable(extra) else (lambda pids=list(extra): [p for p in pids if pid_alive(p)])
     alive = lambda: ((child is not None and child.poll() is None) or any(is_running(i) for i in images)  # noqa: E731
-                     or bool(extra_alive()))
+                     or bool(extra()))
     if child is not None and child.poll() is None:
-        kill(["/PID", str(child.pid), "/T"])
+        kill(["/PID", str(child.pid)])
     for img in images:
         kill(["/IM", img])
-    for p in extra_alive():
-        kill(["/PID", str(p), "/T"])
+    for p in extra():
+        kill(["/PID", str(p)])
     for _ in range(int(timeout)):
         if not alive():
             return "closed"
         sleep(1)
     if child is not None and child.poll() is None:
-        kill(["/F", "/T", "/PID", str(child.pid)])
+        kill(["/F", "/PID", str(child.pid)])
     for img in images:
         kill(["/F", "/IM", img])
-    for p in extra_alive():
-        kill(["/F", "/T", "/PID", str(p)])
+    for p in extra():
+        kill(["/F", "/PID", str(p)])
     return "forced"
 
 
@@ -1013,7 +1049,9 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         if link.stop_requested() and not hold:
             link.update(phase="stopping")
             print(f"bypass: stop requested: asking {name} to close...", file=sys.stderr)
-            how = close_app(cmd[0], child, extra=desc.running() if desc is not None else ())
+            if desc is not None:
+                desc.update()
+            how = close_app(cmd[0], child, extra=desc.running if desc is not None else ())
             link.update(app_closed=how)
             if how == "left":
                 print(f"bypass: {name} did not exit; it stays open without bypass.", file=sys.stderr)

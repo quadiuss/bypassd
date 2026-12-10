@@ -102,7 +102,9 @@ class App:
         self._pending_recent = {}
         self.quit_event = threading.Event()
         self.window = None
-        self.url = None
+        self.url = None                 # with the token: tests and --no-window only
+        self.base, self.token = None, None
+        self.nonces = set()
 
     def note(self, level, text):
         self.manager.note(level, text)
@@ -321,6 +323,20 @@ class App:
                     f"Bypass will close it and open it again through Bypass, with your tabs.")
         return f"{name} is already open. Bypass will close it and open it again through Bypass."
 
+    def window_url(self):
+        """The address a new window opens: a one-time code, not the token. A browser's command
+        line can be read by other programs (on Linux by other users); the page swaps the code
+        for the token once (POST /api/hello), and the code is useless after that."""
+        nonce = secrets.token_urlsafe(18)
+        self.nonces.add(nonce)
+        return f"{self.base}/#n={nonce}"
+
+    def hello(self, nonce):
+        if isinstance(nonce, str) and nonce in self.nonces:
+            self.nonces.discard(nonce)
+            return self.token
+        return None
+
     def do_navigate(self, b):
         """Show a screen of the app (a second start from the Start menu, and the tests)."""
         if b.get("view") in ("home", "settings", "help"):
@@ -331,9 +347,11 @@ class App:
     def icon(self, tile_id):
         """PNG of a tile's program icon (cached), or None."""
         cache = self.__dict__.setdefault("_icons", {})
+        t = (getattr(self, "_tiles", None) or {}).get(tile_id)
+        if not t or not t.get("path"):
+            return None                 # only the tiles on screen: nothing to probe or to fill
         if tile_id not in cache:
-            t = (getattr(self, "_tiles", None) or {}).get(tile_id)
-            cache[tile_id] = icons.exe_icon_png(t["path"]) if t and t.get("path") else None
+            cache[tile_id] = icons.exe_icon_png(t["path"])
         return cache[tile_id]
 
     def do_stop(self, b):
@@ -388,6 +406,9 @@ class App:
         if why:
             return {"error": why}
         path = os.path.abspath(path)
+        known = next((a for a in self.catalog() if a["path"] and os.path.normcase(a["path"]) == os.path.normcase(path)), None)
+        if known and not b.get("args"):
+            return {"id": known["id"], "known": True}       # it already has a tile
         try:
             split_args(b.get("args") or "")
         except ValueError as e:
@@ -495,8 +516,8 @@ class App:
 
     def do_show(self, _b):
         """A second start of the app (Start menu) shows another window of this one."""
-        if self.url:
-            win = desktop.open_window(self.url, os.path.join(self.sd, "gui-window"))
+        if self.base:
+            win = desktop.open_window(self.window_url(), os.path.join(self.sd, "gui-window"))
             if self.window is None and win is not None:
                 self.window = win
                 threading.Thread(target=self._watch_window, daemon=True).start()
@@ -589,7 +610,8 @@ def make_handler(app, token, host_ok):
                 data = app.icon(m.group(1))
                 if not data:
                     return self._send(404, b"no icon", "text/plain")
-                return self._send(200, data, "image/png", {"Cache-Control": "max-age=3600"})
+                return self._send(200, data, "image/png", {"Cache-Control": "max-age=3600",
+                                                            "Cross-Origin-Resource-Policy": "same-origin"})
             name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
             if not re.fullmatch(r"[a-z0-9-]+\.(?:html|css|js|svg|ico)", name):
                 return self._send(404, b"not found", "text/plain")
@@ -602,6 +624,17 @@ def make_handler(app, token, host_ok):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if path == "/api/hello" and self._allowed(False):
+                # The window's one-time code for the token (the only call without the token).
+                if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    return self._send(415, {"error": "json only"})
+                try:
+                    n = min(int(self.headers.get("Content-Length") or 0), 4096)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    tok = app.hello(body.get("nonce")) if isinstance(body, dict) else None
+                except ValueError:
+                    tok = None
+                return self._send(200, {"token": tok}) if tok else self._send(403, {"error": "forbidden"})
             if not path.startswith("/api/") or not self._allowed(True):
                 return self._send(403, {"error": "forbidden"})
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -631,5 +664,6 @@ def serve(app, port=0):
     httpd.RequestHandlerClass = make_handler(app, token, {f"127.0.0.1:{port}"})
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    app.url = f"http://127.0.0.1:{port}/#k={token}"
+    app.base, app.token = f"http://127.0.0.1:{port}", token
+    app.url = f"{app.base}/#k={token}"
     return httpd, port, token

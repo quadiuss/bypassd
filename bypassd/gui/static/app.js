@@ -3,7 +3,7 @@
 "use strict";
 
 // ------------------------------------------------------------------ backend link
-const TOKEN = (() => {
+let TOKEN = (() => {
   const m = location.hash.match(/k=([\w-]+)/);
   if (m) {
     try { sessionStorage.setItem("bypass-token", m[1]); } catch (e) { /* private mode */ }
@@ -12,6 +12,22 @@ const TOKEN = (() => {
   }
   try { return sessionStorage.getItem("bypass-token") || ""; } catch (e) { return ""; }
 })();
+
+// A window opened by Bypass carries a one-time code (#n=...), swapped once for the token.
+async function hello() {
+  const m = location.hash.match(/n=([\w-]+)/);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname);
+  try {
+    const r = await fetch("/api/hello", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce: m[1] }) });
+    const d = await r.json();
+    if (d.token) {
+      TOKEN = d.token;
+      try { sessionStorage.setItem("bypass-token", TOKEN); } catch (e) { /* private mode */ }
+    }
+  } catch (e) { /* shown as "Bypass has closed" by the first poll */ }
+}
 
 async function api(path, body) {
   const opts = { headers: { "X-Bypass-Token": TOKEN }, cache: "no-store" };
@@ -99,10 +115,17 @@ function toast(text, kind) {
 
 /* A dialog. buttons: [{label, value, primary, danger, left}]; resolves with the value (or
    null on Esc / backdrop). `read` collects form values when a button is pressed. */
+let closeDialog = null;
 function dialog({ title, body, buttons, read }) {
+  if (closeDialog) closeDialog(null);       // one dialog at a time: the older one is cancelled
   return new Promise((resolve) => {
     const root = $("modal");
-    const close = (v) => { root.hidden = true; root.replaceChildren(); document.removeEventListener("keydown", onKey); resolve(v); };
+    const close = (v) => {
+      if (closeDialog !== close) return;
+      closeDialog = null;
+      root.hidden = true; root.replaceChildren(); document.removeEventListener("keydown", onKey); resolve(v);
+    };
+    closeDialog = close;
     const onKey = (e) => { if (e.key === "Escape") close(null); };
     const btns = buttons.map((b) => h("button", {
       class: "btn" + (b.primary ? " primary" : "") + (b.danger ? " danger" : "") + (b.left ? " left" : ""),
@@ -226,6 +249,7 @@ async function confirmAdd(r) {
   });
   if (!v) return;
   const res = await act("add-app", { name: v.name, path: v.path, args: v.args });
+  if (res.known && v.button !== "open") toast("That app already has a tile.");
   if (res.id && v.button === "open") {
     await poll();
     const t = S.apps.find((a) => a.id === res.id);
@@ -242,7 +266,8 @@ function handleBrowse() {
   ui.adding = false;
   ui.lastSig["home-apps"] = null;
   const r = j.result || {};
-  if (r.unavailable) confirmAdd({});
+  if (j.error) { toast("The file dialog didn't open. Type the program's path instead.", "error"); confirmAdd({}); }
+  else if (r.unavailable) confirmAdd({});
   else if (r.error) toast(r.error, "error");
   else if (r.path) confirmAdd(r);
 }
@@ -415,9 +440,11 @@ function renderAll_apps() {
         h("div", { class: "desc" }, a.via && !live
           ? `On while ${a.via} runs: it uses the Windows proxy setting, which other apps follow too.`
           : "Turns on the Windows proxy setting, so every app that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself.")),
-      a.via && !live ? toggle(true, () => {}, { label: "All apps", disabled: true }) : toggle(!!live, (on) => {
-        if (on) startApp({ id: "everything", name: "All apps" });
-        else act("stop", { id: a.session });
+      a.via && !live ? toggle(true, () => {}, { label: "All apps", disabled: true }) : toggle(!!live, async (on) => {
+        if (on) await startApp({ id: "everything", name: "All apps" });
+        else if (a.session) await act("stop", { id: a.session });
+        ui.lastSig["home-all"] = null;      // show what the backend says, not the click
+        renderAll_apps();
       }, { label: "All apps", disabled: ui.starting.has("everything") || (live && live.state.label === "Stopping") }))]);
 }
 
@@ -664,8 +691,9 @@ async function poll() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   for (const b of document.querySelectorAll(".tab")) b.addEventListener("click", () => show(b.dataset.view));
+  await hello();
   poll();
   setInterval(poll, 1000);
 });

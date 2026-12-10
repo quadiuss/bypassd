@@ -89,7 +89,9 @@ def main(argv=None):
         import signal
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=app.shutdown, daemon=True).start())
     tmp = _instance_file(sd) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    # Readable by this user only: it holds the API token.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump({"pid": os.getpid(), "port": port, "token": token}, fh)
     os.replace(tmp, _instance_file(sd))
     try:
@@ -97,7 +99,7 @@ def main(argv=None):
             if sys.stdout:
                 print(app.url, flush=True)
         else:
-            app.window = desktop.open_window(app.url, os.path.join(sd, "gui-window"))
+            app.window = desktop.open_window(app.window_url(), os.path.join(sd, "gui-window"))
             if app.window is not None:
                 threading.Thread(target=app._watch_window, daemon=True).start()
         app.quit_event.wait()

@@ -136,13 +136,24 @@ def test_sibling_hint_uses_same_domain_or_ip(tmp_path, monkeypatch):
 def test_own_ca_site_is_passed_through(monkeypatch):
     # Windows Update / Microsoft CDN: their own root, so the certificate fails the public roots
     # by EVERY method, splits included (a split hides the name: not the network's doing).
-    fake_network(monkeypatch, answers={"plain": True, "head8": True},
-                 verdicts={"plain": "intercepted", "head8": "intercepted"})
-    t0 = time.monotonic()
+    fake_network(monkeypatch, answers={"plain": True, "head8": True, "tcp1": True},
+                 verdicts={"plain": "intercepted", "head8": "intercepted", "tcp1": "intercepted"},
+                 delays={"head8": 0.05})
     r = racemod.race("1.2.3.4", 443, "tas02.sls.update.microsoft.com", b"\x16hello",
-                     plan=(("plain", 0.0), ("head8", 0.0), ("tcp1", 0.3)), timeout=2)
+                     plan=(("plain", 0.0), ("head8", 0.0), ("tcp1", 0.1)), timeout=2)
     assert r.unverified and r.strategy == "plain" and r.first == TLS_ANSWER
-    assert time.monotonic() - t0 < 1.0             # decided as soon as two checks agree
+    assert not racemod.race("1.2.3.4", 443, "x", b"\x16hello", allow_own_ca=False,
+                            plan=(("plain", 0.0), ("head8", 0.0)), timeout=2)
+
+
+def test_a_stronger_split_that_passes_beats_the_own_ca_rule(monkeypatch):
+    # The network reassembles head8 and forges the certificate; bytewise gets the real one.
+    fake_network(monkeypatch, answers={"plain": True, "head8": True, "bytewise": True},
+                 verdicts={"plain": "intercepted", "head8": "intercepted", "bytewise": True},
+                 delays={"bytewise": 0.3})
+    r = racemod.race("1.2.3.4", 443, "blocked.example", b"\x16hello",
+                     plan=(("plain", 0.0), ("head8", 0.0), ("bytewise", 0.2)), timeout=2)
+    assert r.strategy == "bytewise" and not r.unverified
 
 
 def test_interception_that_a_split_avoids_is_not_passed_through(monkeypatch):
@@ -242,3 +253,32 @@ def test_send_flight_splits_only_a_client_hello(monkeypatch):
     hello = b"\x16\x03\x03\x00\x02\x01\x00"
     probe.send_flight(a, b"\x14\x03\x03\x00\x01\x01" + hello, "x", "head8")
     assert calls == [hello]
+
+
+def test_a_split_win_rechecks_direct_and_switches_back(tmp_path, monkeypatch):
+    from bypassd import proxy as proxymod
+    from bypassd.policy import DEFAULTS
+    p = proxymod.Proxy(dict(DEFAULTS), str(tmp_path))
+    learned = []
+    monkeypatch.setattr(p.policy, "learn", lambda *a, **k: learned.append(a))
+    p._recheck_direct("example.com", 443, "1.2.3.4", verify=lambda *a, **k: True)
+    for _ in range(50):
+        if learned:
+            break
+        time.sleep(0.02)
+    assert learned and learned[0][2] == "plain"
+    learned.clear()
+    p._recheck_direct("example.com", 443, "1.2.3.4", verify=lambda *a, **k: True)
+    time.sleep(0.1)
+    assert learned == []                          # at most once an hour per site
+    p._recheck_direct("blocked.example", 443, "1.2.3.4", verify=lambda *a, **k: False)
+    time.sleep(0.1)
+    assert learned == []                          # direct really blocked: keep the split
+
+
+def test_race_reports_what_failed(monkeypatch):
+    fake_network(monkeypatch, answers={"plain": False, "head8": True},
+                 verdicts={"plain": False, "head8": True})
+    r = racemod.race("1.2.3.4", 443, "blocked.example", b"\x16hello",
+                     plan=(("plain", 0.0), ("head8", 0.05)), timeout=2)
+    assert r.strategy == "head8" and "plain" in r.failed

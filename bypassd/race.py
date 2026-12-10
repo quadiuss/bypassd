@@ -18,7 +18,6 @@ is about the slower of the two legs (3 round trips), not the sum over all method
 
 With `verify=False` (a method already verified for this site and network) only app legs run.
 """
-import socket
 import threading
 import time
 
@@ -30,8 +29,9 @@ DEFAULT_PLAN = (("plain", 0.0), ("head8", 0.0), ("tls1", 0.15), ("tcp1", 0.15),
 
 
 class RaceResult:
-    def __init__(self, strategy, sock, first, elapsed, verify_failed, unverified=False):
+    def __init__(self, strategy, sock, first, elapsed, verify_failed, unverified=False, failed=()):
         self.strategy, self.sock, self.first, self.elapsed = strategy, sock, first, elapsed
+        self.failed = set(failed)           # strategies that were tried and did not work
         self.verify_failed = verify_failed   # strategies whose certificate check failed
         # True: no certificate passed the public roots by ANY method, splits included. A
         # network intercepts by reading the name, which a split hides; so the site uses its
@@ -47,23 +47,29 @@ def _looks_like_tls_answer(data):
 
 
 def _own_ca_fallback(plan, app, bad, intercepted):
-    """The strategy whose app leg to pass through when the certificate check failed on the
-    certificate itself both for the direct method and for a split (which hides the name, so
-    the network cannot be choosing the certificate). Direct first. Else None."""
+    """The strategy whose app leg to pass through, called only once EVERY method has
+    finished without a winner: the certificate check failed on the certificate itself for the
+    direct method and for every split that completed a handshake (a split hides the name, so
+    a network that reads names cannot be choosing the certificate). Direct first. Else None.
+    Not used when any split was blocked differently (reset, silence): that looks like a filter,
+    and the relay or tunnel tiers get their turn."""
     tried = [p[0] for p in plan]
-    if "plain" not in intercepted:
+    splits = [st for st in tried if st != "plain"]
+    if "plain" not in intercepted or not any(st in intercepted for st in splits):
         return None
-    if not any(st in intercepted for st in tried if st != "plain"):
-        return None
+    if any(st in bad and st not in intercepted and st != "tls1" for st in splits):
+        return None                 # tls1 alone is refused by some servers (record splitting)
     for st in tried:
         if st in app:
             return st
     return None
 
 
-def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log=None):
+def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log=None,
+         allow_own_ca=True):
     """Returns a RaceResult for the first method that works, or None if none did in time.
-    plan: (strategy, delay[, verify]) entries. hello=None runs verify legs only (pre-warming)."""
+    plan: (strategy, delay[, verify]) entries. hello=None runs verify legs only (pre-warming).
+    allow_own_ca: pass a site with its own certificate authority through (see RaceResult)."""
     t0 = time.monotonic()
     lock = threading.Lock()
     done = threading.Event()
@@ -71,6 +77,7 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
     app = {}          # strategy -> (sock, first bytes) once its app leg has an answer
     ok = set()        # strategies whose verify leg passed
     bad = set()       # strategies whose verify leg failed (blocked or intercepted)
+    app_bad = set()   # strategies whose app leg got no TLS answer
     intercepted = set()
     socks = []        # every app-leg socket, for cleanup
     plan = [(p[0], p[1], p[2] if len(p) > 2 else verify) for p in plan]
@@ -87,9 +94,8 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
     def finished(strategy):
         # caller holds the lock: this strategy cannot win any more
         pending.discard(strategy)
-        if state["winner"] is None and (not pending or (
-                hello is not None and _own_ca_fallback(plan, app, bad, intercepted))):
-            done.set()      # nothing left to wait for, or enough to know it is the site's own CA
+        if state["winner"] is None and not pending:
+            done.set()      # nothing left to wait for
 
     def app_leg(strategy, delay):
         if hello is None or done.wait(delay):
@@ -98,6 +104,7 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
             s = split_socket(ip, port, strategy, timeout)
         except OSError:
             with lock:
+                app_bad.add(strategy)
                 finished(strategy)
             return
         with lock:
@@ -112,11 +119,11 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
         except OSError:
             first = b""
         with lock:
+            if not (first and _looks_like_tls_answer(first)):
+                app_bad.add(strategy)
             if first and _looks_like_tls_answer(first):
                 app[strategy] = (s, first)
                 maybe_win(strategy)
-                if state["winner"] is None and _own_ca_fallback(plan, app, bad, intercepted):
-                    done.set()
             else:
                 finished(strategy)
 
@@ -144,9 +151,11 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
     with lock:
         winner = state["winner"]
         done.set()                                  # stop legs that have not started
-        keep = app[winner][0] if winner in app else None
-        if not winner and hello is not None and _own_ca_fallback(plan, app, bad, intercepted):
-            keep = app[_own_ca_fallback(plan, app, bad, intercepted)][0]
+        # Decided once, under the lock, together with the winner.
+        own_ca = (_own_ca_fallback(plan, app, bad, intercepted)
+                  if not winner and hello is not None and allow_own_ca and not pending else None)
+        keep = app[winner or own_ca][0] if (winner or own_ca) in app else None
+        failed = set(bad | app_bad)
         for s in socks:
             if s is not keep:
                 try:
@@ -154,21 +163,14 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
                 except OSError:
                     pass
     elapsed = time.monotonic() - t0
-    if not winner and hello is not None:
-        unverified = _own_ca_fallback(plan, app, bad, intercepted)
-        if unverified:
-            sock, first = app[unverified]
-            for s in socks:
-                if s is not sock:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
-            sock.settimeout(None)
-            if log:
-                log(f"{host}:{port} certificate not from a public root by any method "
-                    f"(the site's own CA): passed through, the app checks it")
-            return RaceResult(unverified, sock, first, elapsed, sorted(intercepted), unverified=True)
+    if own_ca:
+        sock, first = app[own_ca]
+        sock.settimeout(None)
+        if log:
+            log(f"{host}:{port} certificate not from a public root by any method "
+                f"(the site's own CA): passed through, the app checks it")
+        return RaceResult(own_ca, sock, first, elapsed, sorted(intercepted), unverified=True,
+                          failed=failed)
     if not winner:
         if log:
             log(f"{host}:{port} race: no method worked in {elapsed:.2f}s"
@@ -178,4 +180,4 @@ def race(ip, port, host, hello, plan=DEFAULT_PLAN, verify=True, timeout=8.0, log
         return RaceResult(winner, None, b"", elapsed, sorted(intercepted))
     sock, first = app[winner]
     sock.settimeout(None)
-    return RaceResult(winner, sock, first, elapsed, sorted(intercepted))
+    return RaceResult(winner, sock, first, elapsed, sorted(intercepted), failed=failed)

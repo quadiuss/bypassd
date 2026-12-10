@@ -66,6 +66,25 @@ choose an app, press **Start**, see whether it is really connected, press **Stop
   (in the URL fragment, never sent over the network), an exact Host header (no DNS rebinding),
   JSON bodies only (no form posts from websites), a strict Content-Security-Policy, and an
   allow-list for files the app may reveal or links it may open.
+- **One click opens an app.** Tiles are the known apps found on the PC plus apps the user
+  added; options (extra arguments, the Windows proxy setting) are behind each tile's "...".
+  Running sessions are stable rows: only their numbers and log update in place, so buttons
+  never move under the pointer.
+- **Bypass's own window is not "the user's Edge".** The window's browser processes (and
+  their children) are recognised by their profile folder in the command line (Toolhelp
+  snapshot + NtQueryInformationProcess), so Edge can be opened through Bypass while the app
+  window is open, and restarting the user's Edge never closes the app.
+- **Open already? Ask, then restart.** Steam, Roblox and browsers keep one running copy;
+  a new launch would just hand over to it. The app asks first, then closes it (Steam via
+  `steam -shutdown`, browsers with a normal close, then forced for background processes
+  such as Edge's Startup Boost) and reopens it through Bypass (browsers with their tabs).
+- **Launchers.** A program that starts the real app and exits keeps its session alive while
+  what it started runs (process tree followed every second).
+- **Added apps.** A Windows GUI program (subsystem 2 in its .exe header) follows the Windows
+  proxy setting, so it is started with it; console tools get proxy variables.
+- **All apps** is a switch, not an app. With it on, Steam/Roblox/Firefox just open (the
+  setting already points at Bypass). Hints name apps that still connect directly (they were
+  open before) and suggest the Ubisoft fix when Ubisoft's server keeps failing.
 - **No fake settings.** "Automatic connection method" is shown as always on because the
   engine always chooses per site; there is no per-app method switch to show. "Start minimized
   to the tray" is not offered: there is no tray icon.

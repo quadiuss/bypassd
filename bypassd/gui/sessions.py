@@ -70,7 +70,19 @@ class LogWatch:
             f = _FAIL.match(msg)
             if f:
                 self.failed += 1
+                self._cancel_success(f.group(1), now)
                 self.events.append((now, False, None, f.group(1)))
+
+    def _cancel_success(self, host, now):
+        """The proxy logs a connection when it routes it, and again if it then fails: that
+        connection did not work, so it no longer counts as one that did."""
+        for i in range(len(self.events) - 1, max(-1, len(self.events) - 40), -1):
+            t, ok, method, h = self.events[i]
+            if h == host and ok and now - t < 30:
+                self.events[i] = (t, None, method, h)     # None: routed, then failed
+                if self.counts[method] > 0:
+                    self.counts[method] -= 1
+                return
 
     def poll(self):
         if not self.path:
@@ -90,20 +102,25 @@ class LogWatch:
         now = self.clock()
         out = []
         for t, ok, _m, host in reversed(self.events):
-            if not ok and now - t < window and host not in out:
+            if ok is False and now - t < window and host not in out:
                 out.append(host)
         return out[:12]
 
-    def state(self, app_name, waited):
+    def state(self, app_name, waited, app_only=True):
         """(level, label, detail) in plain words."""
         now = self.clock()
         recent = [e for e in self.events if now - e[0] < 120]
         ok = [e for e in recent if e[1]]
-        bad = [e for e in recent if not e[1]]
+        bad = [e for e in recent if e[1] is False]
         total = sum(self.counts.values())
+        if not total and self.failed:
+            hosts = sorted({e[3] for e in self.events if e[1] is False})[:3]
+            return ("problem", "Connection problems",
+                    f"Nothing has connected yet; {self.failed} connection{'s' if self.failed != 1 else ''} "
+                    f"failed ({', '.join(hosts)}).")
         if not total and not self.failed:
             hint = ""
-            if waited > 45:
+            if waited > 45 and app_only:
                 hint = (f" Nothing has connected yet. If {app_name} is open and still offline, it may "
                         "ignore per-app settings: stop it and start it with \"Use the Windows proxy "
                         "setting\" under Options.")
@@ -374,7 +391,9 @@ class Session:
                           "detail": "Connecting to Tor (this can take a minute)." if phase == "tor"
                           else f"Preparing the connection for {name}."}
         else:
-            level, label, detail = self.watch.state("your apps" if self.spec.get("hold") else name, waited)
+            app_only = not self.spec.get("hold") and self.spec.get("scope") != "system" and st.get("mode") != "system"
+            level, label, detail = self.watch.state("your apps" if self.spec.get("hold") else name, waited,
+                                                    app_only=app_only)
             d["state"] = {"level": level, "label": label, "detail": detail}
         return d
 

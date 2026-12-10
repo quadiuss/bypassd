@@ -218,7 +218,10 @@ class Proxy:
         with self._busy_lock:
             self._busy += 1
         try:
-            r = race(ip, port, name, hello, plan=plan, timeout=4.0, log=log)
+            # With a tunnel (Tor) set up, a site whose certificate fails everywhere goes to the
+            # tunnel rather than being passed through: the network may intercept everything.
+            r = race(ip, port, name, hello, plan=plan, timeout=4.0, log=log,
+                     allow_own_ca=not self.cfg.get("tunnel_socks5"))
         finally:
             with self._busy_lock:
                 self._busy -= 1
@@ -236,8 +239,13 @@ class Proxy:
             how = "raced"
             if known:
                 self.policy.failed(name, port)
-            self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
+            if not r.unverified:
+                # A site passed through for its own CA is raced again next time (every method
+                # checked again), not remembered as a plain direct site.
+                self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
         mode = "passthrough" if r.strategy == "plain" else "split"
+        if r.strategy != "plain" and "plain" not in r.failed:
+            self._recheck_direct(name, port, ip)
         if r.unverified:
             how = "own CA"
         log(f"{name}:{port} -> {mode} ({how} {r.strategy}, {r.elapsed:.2f}s)"
@@ -253,6 +261,25 @@ class Proxy:
             t.join()
         finally:
             up.close()
+
+    def _recheck_direct(self, name, port, ip, verify=None):
+        """A split won, but direct did not actually fail (it was slower, or not tried because
+        the site was remembered as needing a split, or a sibling site did). Check direct in the
+        background, at most once an hour per site, and use it from now on if it works, so a
+        site the network does not block is not kept on a workaround."""
+        now = time.time()
+        seen = self.__dict__.setdefault("_rechecked", {})
+        if now - seen.get((name, port), 0) < 3600:
+            return
+        seen[(name, port)] = now
+        from .probe import verified_tls
+        verify = verify or verified_tls
+
+        def run():
+            if verify(ip, name, "plain", timeout=5, port=port) is True:
+                self.policy.learn(name, port, "plain", ip)
+                log(f"{name}:{port} works directly too: direct from now on")
+        threading.Thread(target=run, daemon=True).start()
 
     def plain_splice(self, c, ip, port):
         up = dial(ip, port)

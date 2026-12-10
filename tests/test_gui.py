@@ -154,11 +154,12 @@ def test_close_app_graceful_then_forced():
     kills = []
     r = winlaunch.close_app(r"C:\x\chrome.exe", FakeChild(exits_after=3), is_running=lambda i: False,
                             sleep=lambda s: None, kill=kills.append)
-    assert r == "closed" and kills == [["/PID", "4242", "/T"]]          # never /F when it closes
+    assert r == "closed" and kills == [["/PID", "4242"]]                # never /F when it closes
     kills.clear()
     r = winlaunch.close_app(r"C:\x\chrome.exe", FakeChild(), is_running=lambda i: False,
                             sleep=lambda s: None, kill=kills.append, timeout=3)
-    assert r == "forced" and kills[-1] == ["/F", "/T", "/PID", "4242"]
+    assert r == "forced" and kills[-1] == ["/F", "/PID", "4242"]
+    assert not any("/T" in k for k in kills)        # a tree kill would include a browser it opened
 
 
 def test_close_app_launcher_closes_the_handed_over_program():
@@ -562,3 +563,40 @@ def test_under_all_apps_a_windows_proxy_app_just_opens(server, tmp_path, monkeyp
     finally:
         del a.manager.running                       # the real sessions again, for the teardown
     assert r["launched"] and opened == [[str(prog)]]
+
+
+def test_a_connection_that_failed_after_routing_is_not_a_success():
+    w = sessions.LogWatch(clock=Clock())
+    w.feed("12:00:01 [bypassd] a.example:443 -> passthrough (no rule)\n"
+           "12:00:02 [bypassd] a.example:443 unreachable (ConnectionResetError)\n")
+    assert sum(w.counts.values()) == 0 and w.failed == 1
+    level, label, _ = w.state("App", 5)
+    assert level == "problem"                       # not "Connected"
+    w.feed("12:00:03 [bypassd] b.example:443 -> passthrough (no rule)\n")
+    assert w.state("App", 5)[0] == "connected"
+
+
+def test_waiting_hint_only_for_app_only_sessions():
+    w = sessions.LogWatch(clock=Clock())
+    assert "Windows proxy setting" in w.state("App", 60)[2]
+    assert "Windows proxy setting" not in w.state("your apps", 60, app_only=False)[2]
+
+
+def test_window_gets_a_one_time_code_not_the_token(server):
+    a, port, token, _ = server
+    url = a.window_url()
+    assert token not in url and "#n=" in url
+    nonce = url.split("#n=")[1]
+    code, body, _ = _req(port, "/api/hello", body={"nonce": nonce})
+    assert code == 200 and json.loads(body)["token"] == token
+    assert _req(port, "/api/hello", body={"nonce": nonce})[0] == 403      # used once only
+    assert _req(port, "/api/hello", body={"nonce": "guess"})[0] == 403
+    assert _req(port, "/api/hello", body={"nonce": a.window_url().split("#n=")[1]},
+                host="evil.example:80")[0] == 403
+
+
+def test_icons_only_for_tiles(server):
+    a, port, token, _ = server
+    for i in range(50):
+        assert _req(port, f"/icon/c-{i:010d}.png")[0] == 404
+    assert not getattr(a, "_icons", {})              # nothing cached for unknown ids

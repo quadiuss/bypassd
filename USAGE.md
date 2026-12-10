@@ -122,22 +122,28 @@ bypass remove-app myapp
 
 **Use the Bypass app** (Start menu > Bypass, after running the installer):
 
-1. Choose an app (or **Browse…** for any program) and press **Start**.
-2. The card above shows how it is connecting: *Checking connection* until the app makes its
-   first connection, then *Connected*, *Using an alternative connection* (blocked sites go
-   through the split, relay or Tor) or *Connection problems*. **Technical details** shows the
-   method counts and the live log.
-3. Press **Stop** when you are done: Bypass asks the app to close (Steam as Steam > Exit) and
-   puts back anything it changed.
+1. **Click an app** (Steam, Roblox, Chrome, Edge, Firefox, Brave). It opens through Bypass.
+   For any other program, click **Add an app** once: it gets its own tile.
+2. **Running** at the top shows how it is really connecting, from what its connections did:
+   *Checking connection* until the app makes its first connection, then *Connected*, *Using
+   an alternative connection* (blocked sites go through the split, relay or Tor) or
+   *Connection problems*. The arrow opens the details and the live log.
+3. **Stop** (or just close the app) when you are done: Bypass asks the app to close (Steam as
+   Steam > Exit) and puts back anything it changed.
 
-Each app card says whether only that app is affected or whether the **Windows proxy setting**
-is used (Steam, Roblox, Firefox, "All apps"): then other apps that follow that setting go
-through Bypass too while it runs, and Bypass asks you before the first time. If a session was
-killed and left the setting changed, the home screen and Diagnostics offer **Restore Windows
-proxy settings**. Closing the Bypass window stops its apps (it warns you first).
-
-Diagnostics has a connection test (Steam, Roblox and an ordinary site through Bypass's own
-engine), the setup checks, the activity log and **Create report** (saved in Downloads).
+- **Already open?** Steam starts with Windows and Edge keeps running in the background, so a
+  new window would bypass nothing. Bypass says so and offers to restart the app through
+  Bypass; browsers come back with their tabs.
+- **All apps** (the switch under the tiles) turns on the Windows proxy setting, so every app
+  that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself. Apps that
+  were already open keep their old connections: Bypass names them; restart them.
+- Steam, Roblox, Firefox and most programs you add use the **Windows proxy setting** too
+  (other apps that follow it go through Bypass meanwhile); Bypass asks you the first time.
+- **Hints** appear on a running app when Bypass can tell what would help, for example the
+  Ubisoft fix when Ubisoft's server is unreachable.
+- **Help** has *Check now* (setup checks plus a connection test to Steam, Roblox and an
+  ordinary site), **Restore Windows proxy settings** if a session was killed, a shareable
+  report (saved in Downloads) and the activity log.
 
 The `bypass` command does the same from a terminal, with a few differences (see README.md, "Windows"):
 `bypass roblox`, `bypass steam`, `bypass chrome`, `bypass on` / `bypass off`.

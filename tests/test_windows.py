@@ -723,13 +723,14 @@ def test_pe_subsystem_tells_gui_from_console(tmp_path):
 
 def test_launcher_handoff_follows_the_programs_it_started():
     # Update.exe (10) starts Discord.exe (11), which starts a helper (12); then Update.exe exits.
-    snaps = [[(10, 1, "Update.exe"), (11, 10, "Discord.exe")],
+    created = {10: 100, 11: 110, 12: 120}
+    snaps = [[(10, 1, "Update.exe"), (11, 10, "Discord.exe"), (13, 10, "msedge.exe")],
              [(11, 10, "Discord.exe"), (12, 11, "Discord.exe")],
              [(12, 11, "Discord.exe")]]
-    alive = {11, 12}
-    d = winlaunch.Descendants(10, snapshot=lambda: snaps[0], alive=lambda p: p in alive)
+    d = winlaunch.Descendants(10, snapshot=lambda: snaps[0], created=lambda p: created.get(p))
+    created[13] = 130
     d.update()
-    assert d.running() == [11]
+    assert d.running() == [11]                     # the browser it opened is not part of it
     d.snapshot = lambda: snaps[1]
     d.update()
     assert d.running() == [11, 12]
@@ -738,13 +739,26 @@ def test_launcher_handoff_follows_the_programs_it_started():
     def sleep(_s):
         ticks.append(1)
         if len(ticks) == 2:
-            alive.discard(11)
+            created.pop(11)
         if len(ticks) == 3:
-            alive.discard(12)
+            created.pop(12)
     d.snapshot = lambda: snaps[2]
     assert winlaunch.wait_descendants(d, sleep=sleep) is True and len(ticks) == 3
-    assert winlaunch.wait_descendants(winlaunch.Descendants(5, snapshot=lambda: [], alive=lambda p: True),
-                                      stop=lambda: True) is False
+    stuck = winlaunch.Descendants(5, snapshot=lambda: [], created=lambda p: 1)
+    assert winlaunch.wait_descendants(stuck, stop=lambda: True) is False
+
+
+def test_reused_pids_are_never_adopted_or_closed():
+    # The launcher (10, created at 100) exits; Windows reuses PID 10 for an unrelated program.
+    created = {10: 100, 11: 110, 20: 50}
+    d = winlaunch.Descendants(10, snapshot=lambda: [(20, 10, "notepad.exe")], created=lambda p: created.get(p))
+    d.update()
+    assert d.running() == []                       # 20 is older than its "parent": not ours
+    d.snapshot = lambda: [(11, 10, "Game.exe")]
+    d.update()
+    assert d.running() == [11]
+    created[11] = 999                              # 11 exited and the number was reused
+    assert d.running() == []
 
 
 def test_close_app_also_closes_what_a_launcher_started(monkeypatch):
@@ -757,4 +771,4 @@ def test_close_app_also_closes_what_a_launcher_started(monkeypatch):
         alive.discard(11)
     r = winlaunch.close_app(r"C:\x\Update.exe", None, is_running=lambda i: False, sleep=lambda s: None,
                             kill=kill, extra=[11])
-    assert r == "closed" and ["/PID", "11", "/T"] in kills
+    assert r == "closed" and ["/PID", "11"] in kills
