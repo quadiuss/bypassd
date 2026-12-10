@@ -6,6 +6,7 @@ is handed to the window in the URL fragment (never sent over the network), the H
 name this server exactly (no DNS rebinding), and POST bodies must be JSON (no plain form posts
 from other sites). Static files carry a strict Content-Security-Policy.
 """
+import hashlib
 import json
 import os
 import re
@@ -16,17 +17,22 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import __version__, winlaunch
-from . import catalog, checks, desktop
+from . import catalog, checks, desktop, icons
 from .prefs import Prefs
 from .sessions import Manager
 
 IS_WINDOWS = sys.platform == "win32"
+
+
 def static_file(name):
     """A file of the page; read through importlib so it also works from the Linux .pyz."""
     from importlib import resources
     return (resources.files("bypassd.gui") / "static" / name).read_bytes()
+
+
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
-         ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".ico": "image/x-icon"}
+         ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+         ".png": "image/png"}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
@@ -36,6 +42,11 @@ EVERYTHING = {"id": "everything", "name": "All apps", "path": None,
                             "including apps you start yourself (for example Ubisoft Connect). It stays "
                             "on until you press Stop, and your own setting is put back then."}
 RELAY_SITE = "dmx.upc.ubisoft.com"
+UBISOFT = ("ubisoft.com", "ubi.com", "ubisoftconnect.com", "ubisoft.org")
+
+
+def custom_id(path, args):
+    return "c-" + hashlib.sha1(f"{path}\0{args}".encode()).hexdigest()[:10]
 
 
 def split_args(text):
@@ -103,10 +114,49 @@ class App:
     def catalog(self):
         if time.time() - self._catalog_at > 20:
             self._catalog = catalog.installed()
-            if IS_WINDOWS or self.reg is not None:
-                self._catalog.append(dict(EVERYTHING))
             self._catalog_at = time.time()
         return self._catalog
+
+    def windows_like(self):
+        return IS_WINDOWS or self.reg is not None
+
+    def tiles(self, sessions):
+        """The app tiles: the known apps found on this PC, then the apps the user added."""
+        out = []
+        for a in self.catalog():
+            out.append({**a, "kind": "known", "args": ""})
+        known_paths = {a["path"] for a in out}
+        for r in self.prefs["recent"]:
+            if r.get("app_id") or not r.get("path") or r["path"] in known_paths and not r.get("args"):
+                continue
+            name, path, args = r.get("name") or catalog.friendly_name(r["path"]), r["path"], r.get("args") or ""
+            out.append({"id": custom_id(path, args), "name": name, "path": path, "args": args,
+                        "kind": "custom", "key": catalog.app_key(path),
+                        "missing": not os.path.isfile(path), **catalog.describe(name, path)})
+        live = {s["key"]: s for s in sessions if s["phase"] != "done"}
+        for t in out:
+            s = live.get(t.get("key"))
+            t["session"] = s["id"] if s else None
+            t["icon"] = f"/icon/{t['id']}.png" if IS_WINDOWS and t.get("path") else None
+        self._tiles = {t["id"]: t for t in out}
+        return out
+
+    def hints(self, d):
+        """Suggestions for one session, from what its proxy and connection list show."""
+        out = []
+        if any(h.endswith(UBISOFT) for h in d.get("failed_hosts", [])) and self.windows_like():
+            relay = self.relay_state() or {}
+            if relay.get("status") != "ok":
+                out.append({"text": "Ubisoft Connect can't reach its server on this network. The "
+                                    "Ubisoft fix solves that.", "action": "relay_on",
+                            "label": "Turn on the Ubisoft fix"})
+        around = [a for a in d.get("around") or [] if a.lower() != (d.get("name") or "").lower()]
+        if around and d["phase"] != "done":
+            names = ", ".join(around[:3]) + (" and others" if len(around) > 3 else "")
+            out.append({"text": f"{names} still connect{'s' if len(around) == 1 else ''} directly. "
+                                "Apps that were open before you started Bypass keep their old "
+                                "connections: restart them to use Bypass."})
+        return out
 
     # ------------------------------------------------------------------ state
 
@@ -132,6 +182,7 @@ class App:
         p = self.prefs.data
         sessions = self.manager.list()
         for d in sessions:
+            d["hints"] = self.hints(d)
             entry = self._pending_recent.get(d["id"])
             if entry and (d["phase"] == "running" or d.get("state", {}).get("level") == "stopped"):
                 self.prefs.add_recent(entry)
@@ -140,8 +191,11 @@ class App:
         return {
             "version": __version__, "platform": "windows" if IS_WINDOWS else sys.platform,
             "sessions": sessions,
-            "apps": self.catalog(),
-            "recent": p["recent"],
+            "apps": self.tiles(sessions),
+            "all_apps": ({"available": True, "session": next((s["id"] for s in sessions
+                                                                if s["hold"] and s["phase"] != "done"), None)}
+                         if self.windows_like() else {"available": False}),
+            "nav": self.nav,
             "prefs": {k: p[k] for k in ("theme", "remember_recent", "tor", "first_run_done")},
             "tor_available": checks.tor_available(),
             "leftover_proxy": checks.leftover_proxy(self.sd, self.reg),
@@ -165,9 +219,18 @@ class App:
 
     def do_start(self, b):
         app_id, path = b.get("app_id"), b.get("path")
+        tile = (getattr(self, "_tiles", None) or {}).get(app_id) if app_id else None
+        if tile and tile["kind"] == "custom":
+            app_id, path = None, tile["path"]
+            b = {**b, "args": b.get("args") if b.get("args") is not None else tile["args"],
+                 "name": tile["name"]}
         args = split_args(b.get("args") or "")
         use_system = bool(b.get("use_system"))
         known = next((a for a in self.catalog() if a["id"] == app_id), None) if app_id else None
+        if app_id == "everything":
+            known = dict(EVERYTHING)
+        elif app_id and not known:
+            return {"error": "That app isn't available any more."}
         if known and known["id"] == "everything":
             spec = {"name": "All apps", "app_id": "everything", "key": "@everything", "hold": True,
                     "scope": "system", "args": []}
@@ -180,7 +243,7 @@ class App:
                 if why:
                     return {"error": why}
                 path = os.path.abspath(path)
-                name, cmd = catalog.friendly_name(path), [path]
+                name, cmd = (b.get("name") or catalog.friendly_name(path))[:40], [path]
             info = catalog.describe(name, path, use_system)
             scope_text = info["scope_text"]
             # "system": pass --system (the user chose it); known apps such as Steam use the
@@ -196,6 +259,14 @@ class App:
             self.prefs.allow_system(spec["key"])
         if b.get("restart"):
             spec["restart"] = True
+        elif not spec.get("hold"):
+            why = self.manager.conflict(spec)
+            if why:
+                return {"error": why}
+            open_already = self.already_open(spec["key"])
+            if open_already:
+                return {"need_restart": True, "name": spec["name"], "key": spec["key"],
+                        "text": open_already, "consent": bool(b.get("consent"))}
         if self.prefs["tor"] and checks.tor_available():
             spec["tor"] = True
         spec["extra_flags"] = self.extra_flags
@@ -208,6 +279,39 @@ class App:
             self._pending_recent[s.id] = {"name": spec["name"], "app_id": spec.get("app_id"),
                                           "path": spec.get("path"), "args": b.get("args") or ""}
         return {"session": s.id}
+
+    def already_open(self, key):
+        """Why this app must be restarted to use Bypass (it is open already), or None."""
+        if not IS_WINDOWS or key not in winlaunch.SINGLE_INSTANCE:
+            return None
+        try:
+            if not winlaunch.other_instances(key):
+                return None
+        except OSError:
+            return None
+        name = winlaunch.SINGLE_INSTANCE[key]
+        if key == "steam.exe":
+            return ("Steam is already open (it starts with Windows). Bypass will close it the way "
+                    "Steam > Exit does, then open it again through Bypass. Downloads continue after.")
+        if key in winlaunch.CHROMIUM:
+            return (f"{name} is already open (Windows can keep it running in the background). "
+                    f"Bypass will close it and open it again through Bypass, with your tabs.")
+        return f"{name} is already open. Bypass will close it and open it again through Bypass."
+
+    def do_navigate(self, b):
+        """Show a screen of the app (a second start from the Start menu, and the tests)."""
+        if b.get("view") in ("home", "settings", "help"):
+            self.nav = {"view": b["view"], "seq": (self.nav or {}).get("seq", 0) + 1}
+
+    nav = None
+
+    def icon(self, tile_id):
+        """PNG of a tile's program icon (cached), or None."""
+        cache = self.__dict__.setdefault("_icons", {})
+        if tile_id not in cache:
+            t = (getattr(self, "_tiles", None) or {}).get(tile_id)
+            cache[tile_id] = icons.exe_icon_png(t["path"]) if t and t.get("path") else None
+        return cache[tile_id]
 
     def do_stop(self, b):
         try:
@@ -248,7 +352,26 @@ class App:
                   else "Steam starts on its own again when you sign in.")
 
     def do_remove_recent(self, b):
-        self.prefs.remove_recent(b.get("path"), b.get("args") or "")
+        t = (getattr(self, "_tiles", None) or {}).get(b.get("id"))
+        if t and t["kind"] == "custom":
+            self.prefs.remove_recent(t["path"], t["args"])
+        elif b.get("path"):
+            self.prefs.remove_recent(b.get("path"), b.get("args") or "")
+
+    def do_add_app(self, b):
+        """Add a program as a tile (after Browse), without starting it."""
+        path = b.get("path")
+        why = catalog.validate_path(path)
+        if why:
+            return {"error": why}
+        path = os.path.abspath(path)
+        try:
+            split_args(b.get("args") or "")
+        except ValueError as e:
+            return {"error": str(e)}
+        self.prefs.add_recent({"name": (b.get("name") or "").strip()[:40] or catalog.friendly_name(path),
+                               "app_id": None, "path": path, "args": b.get("args") or ""}, force=True)
+        return {"id": custom_id(path, b.get("args") or "")}
 
     def do_browse(self, _b):
         def pick():
@@ -407,7 +530,8 @@ def make_handler(app, token, host_ok):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            if "Cache-Control" not in (extra or {}):
+                self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             for k, v in (extra or {}).items():
@@ -437,6 +561,12 @@ def make_handler(app, token, host_ok):
                 return self._send(404, {"error": "not found"})
             if not self._allowed(False):
                 return self._send(403, b"forbidden", "text/plain")
+            m = re.fullmatch(r"/icon/([\w-]{1,40})\.png", path)
+            if m:
+                data = app.icon(m.group(1))
+                if not data:
+                    return self._send(404, b"no icon", "text/plain")
+                return self._send(200, data, "image/png", {"Cache-Control": "max-age=3600"})
             name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
             if not re.fullmatch(r"[a-z0-9-]+\.(?:html|css|js|svg|ico)", name):
                 return self._send(404, b"not found", "text/plain")

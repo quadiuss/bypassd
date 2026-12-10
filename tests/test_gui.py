@@ -103,14 +103,17 @@ def test_prefs_validate_and_recent(tmp_path):
         p.set(theme="purple")
     with pytest.raises(KeyError):
         p.set(nonsense=1)
-    for i in range(9):
+    for i in range(15):
         p.add_recent({"name": f"a{i}", "path": f"/a{i}", "args": ""})
     p.add_recent({"name": "a3", "path": "/a3", "args": ""})
-    assert [r["path"] for r in p["recent"]][:2] == ["/a3", "/a8"] and len(p["recent"]) == 6
+    assert [r["path"] for r in p["recent"]][:2] == ["/a3", "/a14"] and len(p["recent"]) == 12
+    p.add_recent({"name": "Mine", "path": "/mine", "args": ""}, force=True)    # added with "Add an app"
+    p.add_recent({"name": "mine", "path": "/mine", "args": ""})               # later opened: keeps its name
+    assert p["recent"][0]["name"] == "Mine" and p["recent"][0]["added"]
     p.set(remember_recent=False)
-    assert p["recent"] == []
+    assert [r["path"] for r in p["recent"]] == ["/mine"]                     # added apps stay
     p.add_recent({"name": "b", "path": "/b", "args": ""})
-    assert Prefs(str(tmp_path / "gui.json"))["recent"] == []
+    assert [r["path"] for r in Prefs(str(tmp_path / "gui.json"))["recent"]] == ["/mine"]
 
 
 def test_split_args():
@@ -401,7 +404,7 @@ def test_api_full_session_through_the_server(server):
 
     wait_for(lambda: state()[0]["state"]["level"] == "connected")
     st = state()[1]
-    assert st["recent"][0]["path"] == os.path.abspath(exe)
+    assert any(t["kind"] == "custom" and t["path"] == os.path.abspath(exe) for t in st["apps"])
     _req(port, "/api/stop", token=token, body={"id": sid})
     wait_for(lambda: state()[0]["phase"] == "done", timeout=60)
     assert state()[0]["state"]["level"] == "stopped"
@@ -453,4 +456,88 @@ def test_a_program_that_fails_is_not_remembered(server, tmp_path):
         return json.loads(_req(port, "/api/state", token=token)[1])
     s = wait_for(lambda: next((x for x in state()["sessions"] if x["id"] == sid and x["phase"] == "done"), None))
     assert s["state"]["level"] == "failed" and "couldn't be started" in s["state"]["detail"]
-    assert state()["recent"] == []
+    assert not any(t.get("path") == str(bad) for t in state()["apps"])
+
+
+def test_closing_the_app_with_sessions_does_not_need_windows(env):
+    """Stopping everything ends in a proxy-setting cleanup that only exists on Windows."""
+    tmp, app = env
+    a = App(str(tmp / "s"), str(tmp / "c.json"), str(tmp / "g.json"), extra_flags=["--host-net"])
+    up = Upstream()
+    a.manager.start(_spec(app, up.port))
+    wait_for(lambda: a.manager.running())
+    a.shutdown(stop_sessions=True)                 # raised ModuleNotFoundError: winreg on Linux
+    assert a.quit_event.is_set() and not a.manager.running()
+
+
+# ---------------------------------------------------------------------------- tiles, restart, hints
+
+def test_added_app_becomes_a_tile_and_starts_by_id(server, tmp_path):
+    a, port, token, app = server
+    prog = tmp_path / ("tool.exe" if IS_WINDOWS else "tool")
+    prog.write_text("x")
+    prog.chmod(0o755)
+    r = json.loads(_req(port, "/api/add-app", token=token, body={"name": "My tool", "path": str(prog)})[1])
+    st = json.loads(_req(port, "/api/state", token=token)[1])
+    tile = next(t for t in st["apps"] if t["id"] == r["id"])
+    assert tile["name"] == "My tool" and tile["kind"] == "custom" and tile["path"] == str(prog)
+    started = []
+    a.manager.start = lambda spec: started.append(spec) or type("S", (), {"id": "x"})()
+    a.already_open = lambda key: None
+    json.loads(_req(port, "/api/start", token=token, body={"app_id": r["id"]})[1])
+    assert started[0]["name"] == "My tool" and started[0]["path"] == str(prog)
+    _req(port, "/api/remove-recent", token=token, body={"id": r["id"]})
+    st = json.loads(_req(port, "/api/state", token=token)[1])
+    assert not any(t["id"] == r["id"] for t in st["apps"])
+    assert st["all_apps"]["available"]               # a Windows-like app (fake registry)
+
+
+def test_an_app_that_is_open_already_asks_to_restart(server, tmp_path):
+    a, port, token, _ = server
+    prog = tmp_path / ("steam.exe" if IS_WINDOWS else "steam")
+    prog.write_text("x")
+    prog.chmod(0o755)
+    started = []
+    a.manager.start = lambda spec: started.append(spec) or type("S", (), {"id": "x"})()
+    a.already_open = lambda key: "Steam is already open." if key.startswith("steam") else None
+    a.prefs.allow_system("steam.exe")
+    a.prefs.allow_system("steam")
+    r = json.loads(_req(port, "/api/start", token=token, body={"path": str(prog)})[1])
+    assert r["need_restart"] and r["text"] == "Steam is already open." and not started
+    r = json.loads(_req(port, "/api/start", token=token, body={"path": str(prog), "restart": True})[1])
+    assert r["session"] and started[0]["restart"]
+
+
+def test_hints_for_ubisoft_and_apps_around_bypass(server):
+    a, port, token, _ = server
+    a.relay_state = lambda: {"sites": [], "status": "off"}
+    d = {"name": "All apps", "phase": "running", "failed_hosts": ["dmx.upc.ubisoft.com"],
+         "around": ["Edge", "Chrome"]}
+    hints = a.hints(d)
+    assert hints[0]["action"] == "relay_on"
+    assert "Edge, Chrome still connect directly" in hints[1]["text"]
+    a.relay_state = lambda: {"sites": ["dmx.upc.ubisoft.com"], "status": "ok"}
+    assert len(a.hints(d)) == 1                       # the fix is on: no suggestion
+
+
+def test_apps_around_bypass_leave_out_windows_itself(tmp_path):
+    f = tmp_path / "connections.txt"
+    f.write_text("10:00:00  msedge.exe (1)  1.2.3.4:443  ESTABLISHED  v4\n"
+                 "10:00:00  svchost.exe (2)  1.2.3.4:443  ESTABLISHED  v4\n"
+                 "10:00:00  pid 3 (3)  1.2.3.4:443  ESTABLISHED  v4\n"
+                 "10:00:01  msedge.exe (1)  1.2.3.5:443  ESTABLISHED  v4\n"
+                 "10:00:01  Discord.exe (9)  1.2.3.6:443  ESTABLISHED  v4\n")
+    assert sessions.around_bypass(str(f)) == ["Edge", "Discord"]
+
+
+def test_icon_png_encoding():
+    from bypassd.gui import icons
+    bgra = bytes([255, 0, 0, 255]) * 4                # 2x2 blue, opaque
+    rows = icons.bgra_to_rgba_rows(bgra, 2, 2)
+    assert rows[0] == bytes([0, 0, 255, 255]) * 2
+    no_alpha = bytes([0, 0, 255, 0]) * 4               # old icon: alpha from the mask
+    mask = bytes([255, 255, 255, 255]) + bytes(4) * 3   # first pixel transparent
+    rows = icons.bgra_to_rgba_rows(no_alpha, 2, 2, mask)
+    assert rows[0][3] == 0 and rows[0][7] == 255
+    png = icons.png(rows, 2, 2)
+    assert png.startswith(b"\x89PNG") and b"IEND" in png

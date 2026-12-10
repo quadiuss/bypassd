@@ -33,7 +33,7 @@ def app_window_browser():
     return None
 
 
-def open_window(url, profile_dir, size=(1040, 760)):
+def open_window(url, profile_dir, size=(940, 720)):
     """Show the app. Returns the window's process (its exit = the window was closed), or None
     if the page was opened in the default browser instead."""
     exe = app_window_browser()

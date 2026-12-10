@@ -45,6 +45,8 @@ def leftover_proxy(sd, reg=None):
 
 def restore_proxy(sd, reg=None):
     """'restored', 'nothing', or 'busy' (a live session holds the setting)."""
+    if not IS_WINDOWS and reg is None:
+        return "nothing"                # there is no Windows proxy setting
     sp = winlaunch.SystemProxy(sd, reg)
     if sp.holder():
         return "busy"
@@ -240,7 +242,7 @@ def connection_test(cfg_path, sd, sites=TEST_SITES, timeout=25):
         r["method"] = method
         if r["ok"]:
             r["text"] = {"direct": "Works directly.",
-                         "alternative": "Blocked by the network, works through Bypass's alternative route.",
+                         "alternative": "Works through Bypass's alternative route.",
                          "relay": "Works through the local relay.",
                          "tor": "Works through Tor."}.get(method, "Works.")
     return [r for r in results if r], [ln for ln in log.splitlines() if ln.strip()][-40:]

@@ -49,7 +49,9 @@ WATCH = {"bloxstrap.exe": _ROBLOX_CHAIN, "fishstrap.exe": _ROBLOX_CHAIN,
 # Bloxstrap and Fishstrap open their settings window unless told to start the player.
 PLAYER_FLAG = {"bloxstrap.exe": "-player", "fishstrap.exe": "-player"}
 SINGLE_INSTANCE = {"steam.exe": "Steam", "firefox.exe": "Firefox", "zen.exe": "Zen",
-                   "robloxplayerbeta.exe": "Roblox", **{c: "this browser" for c in CHROMIUM}}
+                   "robloxplayerbeta.exe": "Roblox",
+                   **{c: c[:-4].capitalize() for c in CHROMIUM},
+                   "msedge.exe": "Edge", "chrome.exe": "Chrome"}
 
 
 # ---------------------------------------------------------------------------- paths and apps
@@ -239,6 +241,118 @@ def pid_alive(pid):
 
 
 _NO_WINDOW = 0x08000000 if IS_WINDOWS else 0       # CREATE_NO_WINDOW
+
+# The Bypass app's own window is a Microsoft Edge (or Chrome) process with its own profile
+# folder, %LOCALAPPDATA%\bypassd\gui-window. It must never count as "the user's Edge is open",
+# nor be closed when the user's browser is restarted.
+GUI_WINDOW_MARK = "gui-window"
+
+
+def processes():
+    """[(pid, parent pid, image name)] of every process (Toolhelp snapshot), or None."""
+    if not IS_WINDOWS:
+        return None
+    from ctypes import wintypes
+
+    class ENTRY(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)                 # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return None
+    out = []
+    try:
+        e = ENTRY()
+        e.dwSize = ctypes.sizeof(ENTRY)
+        ok = k32.Process32FirstW(wintypes.HANDLE(snap), ctypes.byref(e))
+        while ok:
+            out.append((e.th32ProcessID, e.th32ParentProcessID, e.szExeFile))
+            ok = k32.Process32NextW(wintypes.HANDLE(snap), ctypes.byref(e))
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(snap))
+    return out
+
+
+def command_line(pid):
+    """A process's command line (same user), or "" if it cannot be read."""
+    if not IS_WINDOWS:
+        return ""
+    from ctypes import wintypes
+
+    class USTR(ctypes.Structure):
+        _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                    ("Buffer", ctypes.c_void_p)]
+
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x1000, False, pid)                     # QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        size = 32768
+        buf = ctypes.create_string_buffer(size)
+        ret = ctypes.c_ulong()
+        # ProcessCommandLineInformation (60): a UNICODE_STRING followed by the text.
+        status = ctypes.windll.ntdll.NtQueryInformationProcess(wintypes.HANDLE(h), 60, buf, size,
+                                                               ctypes.byref(ret))
+        if status != 0:
+            return ""
+        u = USTR.from_buffer(buf)
+        return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
+    except (AttributeError, OSError, ValueError):
+        return ""
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
+
+
+def other_instances(image, procs=None, cmdline=None):
+    """PIDs of `image` that belong to the user, not to the Bypass app's own window (whose
+    browser processes, and their children, are left out). Falls back to tasklist."""
+    procs = processes() if procs is None else procs
+    if procs is None:
+        return [0] if running(image) else []
+    cmdline = cmdline or command_line
+    low = image.lower()
+    ours = {pid for pid, _pp, name in procs
+            if name.lower() == low and GUI_WINDOW_MARK in cmdline(pid).lower()}
+    grew = bool(ours)
+    while grew:                                  # renderers and helpers of the app's window
+        grew = False
+        for pid, ppid, _name in procs:
+            if ppid in ours and pid not in ours:
+                ours.add(pid)
+                grew = True
+    return [pid for pid, _pp, name in procs if name.lower() == low and pid not in ours]
+
+
+def close_instances(image, find=None, kill=None, sleep=time.sleep, timeout=10):
+    """Close the user's copies of a program (not the Bypass window): first as the window's
+    close button would, then forced for what is left (Edge keeps background processes with
+    no window). Returns the PIDs still running ([] when closed)."""
+    find = find or (lambda: other_instances(image))
+    kill = kill or _taskkill
+    pids = find()
+    for p in pids:
+        kill(["/PID", str(p)])
+    for _ in range(int(timeout)):
+        pids = find()
+        if not pids:
+            return []
+        sleep(1)
+    for p in pids:
+        kill(["/F", "/PID", str(p)])
+    for _ in range(5):
+        pids = find()
+        if not pids:
+            return []
+        sleep(1)
+    return pids
 
 
 def wait_handoff(images, is_running=None, sleep=time.sleep, grace=3, stop=None):
@@ -708,7 +822,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         if not hold:
             cmd = resolve_cmd(cmd)
             exe = ntpath.basename(cmd[0]).lower()
-            if exe in SINGLE_INSTANCE and running(ntpath.basename(cmd[0])):
+            if exe in SINGLE_INSTANCE and other_instances(ntpath.basename(cmd[0])):
                 held = sysproxy.holder() if sysproxy else None
                 if held and not restart:
                     sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open through bypass (run {held},"
@@ -731,9 +845,19 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                              "\n        so a new window would only reconnect to it. Either:\n"
                              "          bypass --restart steam      close it cleanly and reopen it through bypass\n"
                              "          bypass autostart steam      make Steam start through bypass at sign-in")
+                elif restart:
+                    print(f"bypass: closing the open {SINGLE_INSTANCE[exe]} to reopen it through bypass...",
+                          file=sys.stderr)
+                    left = close_instances(ntpath.basename(cmd[0]))
+                    if left:
+                        sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} could not be closed (still running: "
+                                 f"{len(left)} process(es)). Close it yourself, then try again.")
+                    if exe in CHROMIUM:
+                        cmd = cmd + ["--restore-last-session"]      # bring its tabs back
                 else:
-                    sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass. Close it completely"
-                             " first;\n        otherwise the new window only reconnects to the running copy.")
+                    sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open outside bypass (browsers may"
+                             " also run in the\n        background). Close it completely, or let bypass do it:"
+                             f" bypass --restart {exe[:-4]}")
             mode = capture_mode(cmd[0], force_system)
             if host_net and mode == "system":
                 mode = "env"           # Linux --host-net: there is no Windows proxy setting

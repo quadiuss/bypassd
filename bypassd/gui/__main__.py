@@ -127,5 +127,5 @@ if __name__ == "__main__":
                 fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + detail + "\n")
         except Exception:                       # noqa: BLE001
             pass
-        _fatal("Bypass couldn't start.\n\n" + detail.strip().splitlines()[-1])
+        _fatal("Bypass stopped because of an error.\n\n" + detail.strip().splitlines()[-1])
         sys.exit(1)

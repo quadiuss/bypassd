@@ -87,7 +87,7 @@ Step "App: state, checks, connection test"
 Start-App
 $st = Api 'state'
 Write-Host "version $($st.version); apps: $(($st.apps | ForEach-Object { $_.id }) -join ', ')"
-if (-not ($st.apps.id -contains 'everything')) { Fail "no 'All apps' entry" }
+if (-not $st.all_apps.available) { Fail "no 'All apps' switch" }
 try { Invoke-RestMethod -NoProxy "$script:base/api/state" | Out-Null; Fail "API answered without the token" } catch { }
 Api 'checks' @{} | Out-Null
 $checks = Wait-For 'checks' { $j = (Api 'state').jobs.checks; if ($j.result) { $j.result } }
@@ -195,6 +195,31 @@ Api 'prefs' @{ theme = 'dark' } | Out-Null
 Start-Sleep 2
 Screenshot '3-home-dark'
 Api 'prefs' @{ theme = 'system' } | Out-Null
+
+Step "Window: Edge opens through Bypass while the user's Edge AND Bypass's own (Edge) window are open"
+Start-Process msedge -ArgumentList '--no-first-run', 'about:blank' | Out-Null      # the user's Edge
+Start-Sleep 6
+$r = Api 'start' @{ app_id = 'msedge'; args = 'https://example.com/' }
+if (-not $r.need_restart) { Fail "Edge is open: expected an offer to restart it, got $($r | ConvertTo-Json -Compress)" }
+Write-Host "  asked first: $($r.text)"
+$r = Api 'start' @{ app_id = 'msedge'; args = 'https://example.com/'; restart = $true }
+if ($r.error) { Fail "start Edge: $($r.error)" }
+$sid = $r.session
+$s = Wait-For 'Edge connected through Bypass' { $x = Session $sid; if ($x.state.level -in 'connected', 'alternative') { $x } } 90
+Write-Host "  Edge: $($s.state.label), mode $($s.mode), $(($s.counts | ConvertTo-Json -Compress))"
+if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\gui-window' -and $_.CommandLine -match '--app=' })) {
+    Fail "restarting the user's Edge closed Bypass's own window"
+}
+Start-Sleep 4
+Screenshot '4-edge-running'
+Api 'navigate' @{ view = 'settings' } | Out-Null; Start-Sleep 2; Screenshot '5-settings'
+Api 'navigate' @{ view = 'help' } | Out-Null; Api 'checks' @{} | Out-Null; Start-Sleep 6; Screenshot '6-help'
+Api 'navigate' @{ view = 'home' } | Out-Null
+Api 'stop' @{ id = $sid } | Out-Null
+$s = Wait-For 'Edge stopped' { $x = Session $sid; if ($x.phase -eq 'done') { $x } } 90
+Write-Host "  after Stop: $($s.state.label) - $($s.state.detail)"
+if ($s.state.level -ne 'stopped') { Fail "Edge stop: $($s.state.label)" }
+
 Step "Window: a second start reuses the running app"
 Start-Process $lnk; Start-Sleep 5
 $apps = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -match 'bypassd.gui' }

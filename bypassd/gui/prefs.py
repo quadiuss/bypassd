@@ -10,7 +10,7 @@ DEFAULTS = {
     "recent": [],                 # [{"name", "path", "args", "app_id"}], newest first
     "system_ok": [],              # app keys the user agreed may use the Windows proxy setting
 }
-MAX_RECENT = 6
+MAX_RECENT = 12
 
 
 class Prefs:
@@ -45,13 +45,20 @@ class Prefs:
                 raise ValueError(k)
             self.data[k] = v
         if not self.data["remember_recent"]:
-            self.data["recent"] = []
+            # Forget apps remembered automatically; keep the ones the user added on purpose.
+            self.data["recent"] = [e for e in self.data["recent"] if e.get("added")]
         self.save()
 
-    def add_recent(self, entry):
-        if not self.data["remember_recent"]:
+    def add_recent(self, entry, force=False):
+        """Remember an app the user started (or added: force, even if remembering is off)."""
+        if not self.data["remember_recent"] and not force:
             return
+        if force:
+            entry = {**entry, "added": True}
         same = lambda e: e.get("path") == entry.get("path") and e.get("args") == entry.get("args")  # noqa: E731
+        old = next((e for e in self.data["recent"] if same(e)), None)
+        if old and old.get("added"):
+            entry = {**entry, "added": True, "name": old.get("name") or entry.get("name")}
         self.data["recent"] = ([entry] + [e for e in self.data["recent"] if not same(e)])[:MAX_RECENT]
         self.save()
 

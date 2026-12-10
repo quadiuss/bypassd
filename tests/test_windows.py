@@ -664,3 +664,37 @@ def test_runs_are_pruned_but_live_and_recent_ones_kept(tmp_path):
     left = sorted(os.listdir(runs))
     assert "20261101-live" in left                      # still going: kept
     assert len(left) == 16                              # 15 newest + the live one
+
+
+# ---------------------------------------------------------------- the app's own window vs the user's browser
+
+PROCS = [(10, 1, "msedge.exe"), (11, 10, "msedge.exe"), (12, 10, "msedge.exe"),   # the Bypass window
+         (20, 1, "msedge.exe"), (21, 20, "msedge.exe"),                          # the user's Edge
+         (30, 1, "steam.exe")]
+CMDS = {10: r'"msedge.exe" --app=http://127.0.0.1:5000/ --user-data-dir=C:\U\AppData\Local\bypassd\gui-window',
+        11: "msedge.exe --type=renderer", 12: "msedge.exe --type=gpu-process",
+        20: "msedge.exe --no-startup-window --win-session-start", 21: "msedge.exe --type=renderer"}
+
+
+def test_the_bypass_window_is_not_the_users_edge():
+    pids = winlaunch.other_instances("msedge.exe", PROCS, lambda p: CMDS.get(p, ""))
+    assert pids == [20, 21]
+    only_ours = [p for p in PROCS if p[0] in (10, 11, 12)]
+    assert winlaunch.other_instances("msedge.exe", only_ours, lambda p: CMDS.get(p, "")) == []
+    assert winlaunch.other_instances("steam.exe", PROCS, lambda p: CMDS.get(p, "")) == [30]
+
+
+def test_close_instances_graceful_then_forced():
+    alive = {20, 21}
+    kills = []
+
+    def kill(args):
+        kills.append(args)
+        if args[0] == "/F":
+            alive.discard(int(args[2]))
+        elif args[1] == "20":
+            pass                                   # background Edge: no window, ignores the close
+    left = winlaunch.close_instances("msedge.exe", find=lambda: sorted(alive), kill=kill,
+                                     sleep=lambda s: None, timeout=2)
+    assert left == []
+    assert ["/PID", "20"] in kills and ["/F", "/PID", "20"] in kills

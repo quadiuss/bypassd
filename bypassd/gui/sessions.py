@@ -85,6 +85,15 @@ class LogWatch:
         if data:
             self.feed(data)
 
+    def failed_hosts(self, window=300):
+        """Sites that failed in the last `window` seconds, most recent first."""
+        now = self.clock()
+        out = []
+        for t, ok, _m, host in reversed(self.events):
+            if not ok and now - t < window and host not in out:
+                out.append(host)
+        return out[:12]
+
     def state(self, app_name, waited):
         """(level, label, detail) in plain words."""
         now = self.clock()
@@ -329,7 +338,10 @@ class Session:
              "hold": bool(self.spec.get("hold")), "tor": bool(self.spec.get("tor")),
              "started": self.spec.get("started"), "mode": st.get("mode"), "port": st.get("port"),
              "pid": self.pid(), "counts": dict(self.watch.counts), "failed": self.watch.failed,
-             "log": list(self.watch.lines)[-60:], "phase": phase}
+             "log": list(self.watch.lines)[-60:], "phase": phase, "ended": self.finished_at,
+             "key": self.spec.get("key"), "failed_hosts": self.watch.failed_hosts()}
+        if d["scope"] == "system" and st.get("run_dir"):
+            d["around"] = around_bypass(os.path.join(st["run_dir"], "connections.txt"))
         waited = time.time() - (self.spec.get("started") or time.time())
         if phase == "done":
             rc = self.exit_code()
@@ -365,6 +377,33 @@ class Session:
             level, label, detail = self.watch.state("your apps" if self.spec.get("hold") else name, waited)
             d["state"] = {"level": level, "label": label, "detail": detail}
         return d
+
+
+# Windows' own components that connect directly whatever the proxy setting says: not worth
+# telling the user about.
+_QUIET = {"svchost.exe", "system", "lsass.exe", "msmpeng.exe", "searchhost.exe", "searchapp.exe",
+          "startmenuexperiencehost.exe", "lockapp.exe", "crossdeviceservice.exe", "smartscreen.exe",
+          "microsoftstartfeedprovider.exe", "softlandingtask.exe", "widgets.exe", "widgetservice.exe",
+          "phoneexperiencehost.exe", "onedrive.exe", "backgroundtaskhost.exe", "runtimebroker.exe",
+          "taskhostw.exe", "explorer.exe", "msedgewebview2.exe", "textinputhost.exe", "shellexperiencehost.exe"}
+_NICE = {"msedge.exe": "Edge", "chrome.exe": "Chrome", "firefox.exe": "Firefox", "brave.exe": "Brave",
+         "steam.exe": "Steam", "steamwebhelper.exe": "Steam", "discord.exe": "Discord",
+         "spotify.exe": "Spotify", "robloxplayerbeta.exe": "Roblox", "opera.exe": "Opera",
+         "upc.exe": "Ubisoft Connect", "epicgameslauncher.exe": "Epic Games Launcher",
+         "whatsapp.exe": "WhatsApp", "telegram.exe": "Telegram", "zoom.exe": "Zoom", "ms-teams.exe": "Teams"}
+
+
+def around_bypass(path):
+    """Programs that connected to the web around the proxy during a session, by name."""
+    from ..wintcp import summarize
+    out = {}
+    for prog, n in summarize(path).items():
+        low = prog.lower()
+        if low in _QUIET or low.startswith("pid "):
+            continue
+        name = _NICE.get(low) or (prog[:-4] if low.endswith(".exe") else prog)
+        out[name] = out.get(name, 0) + n
+    return sorted(out, key=lambda k: -out[k])[:6]
 
 
 class Manager:
