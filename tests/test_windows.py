@@ -772,3 +772,40 @@ def test_close_app_also_closes_what_a_launcher_started(monkeypatch):
     r = winlaunch.close_app(r"C:\x\Update.exe", None, is_running=lambda i: False, sleep=lambda s: None,
                             kill=kill, extra=[11])
     assert r == "closed" and ["/PID", "11"] in kills
+
+
+# ---------------------------------------------------------------- Microsoft Store apps and All apps
+
+def test_store_apps_allow_records_and_undo_removes_only_ours(tmp_path):
+    from bypassd import winstore
+    sd = str(tmp_path)
+    a, b, c = ("S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1-2-3-4-5-6-8", "S-1-15-2-1-2-3-4-5-6-9")
+    scripts = []
+
+    def runner(path):
+        scripts.append(open(path).read())
+        return 0
+    # c was exempted already by another tool (Fiddler): left alone.
+    assert winstore.allow(sd, runner=runner, apps={a: "Store", b: "Xbox", c: "Mail"}, already={c}) == "allowed"
+    assert f"-a '-p={a}'" in scripts[0] and f"-p={b}" in scripts[0] and c not in scripts[0]
+    assert winstore.recorded(sd) == {a, b}
+    assert winstore.undo(sd, runner=runner) == "off"
+    assert f"-d '-p={a}'" in scripts[1] and c not in scripts[1]
+    assert winstore.recorded(sd) == set()
+    assert winstore.undo(sd, runner=runner) == "off" and len(scripts) == 2   # nothing left to undo
+
+
+def test_store_apps_declined_prompt_changes_nothing(tmp_path):
+    from bypassd import winstore
+    sd = str(tmp_path)
+    r = winstore.allow(sd, runner=lambda p: None, apps={"S-1-15-2-1-2-3-4-5-6-7": "Store"}, already=set())
+    assert r == "declined" and winstore.recorded(sd) == set()
+
+
+def test_store_apps_script_takes_only_real_sids(tmp_path):
+    from bypassd import winstore
+    seen = []
+    winstore.allow(str(tmp_path), runner=lambda p: seen.append(open(p).read()) or 0,
+                   apps={"S-1-15-2-1-2-3-4-5-6-7": "ok", "S-1-15-2-1'; Remove-Item C:\\ -Recurse; '": "bad"},
+                   already=set())
+    assert "Remove-Item" not in seen[0]

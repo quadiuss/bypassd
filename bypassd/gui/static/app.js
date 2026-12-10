@@ -463,7 +463,8 @@ function setting(name, desc, control) {
 function renderSettings() {
   const p = S.prefs;
   const relayJob = S.jobs.relay;
-  region("view-settings", [p, S.tor_available, S.signin, S.steam_autostart, S.relay, relayJob.running, S.platform, S.version], () => {
+  region("view-settings", [p, S.tor_available, S.signin, S.steam_autostart, S.relay, relayJob.running, S.platform, S.version,
+    S.store_apps, S.jobs.store.running], () => {
     const out = [];
     out.push(h("div", { class: "head" }, h("h2", {}, "General")));
     const general = [
@@ -496,6 +497,14 @@ function renderSettings() {
         relayJob.running ? h("span", { class: "row muted small" }, h("span", { class: "spinner" }), "Waiting for Windows")
           : h("button", { class: "btn", onclick: () => relayFlow(!on) }, on ? "Turn off" : r.sites.length ? "Set up again" : "Turn on")));
     }
+    if (S.store_apps) {
+      const allowed = S.store_apps === "allowed";
+      conn.push(setting("Microsoft Store apps with All apps",
+        allowed ? "Allowed: Store apps (Store, Xbox, Mail, Netflix...) can use Bypass when All apps is on."
+          : "Windows keeps Store apps from reaching programs on this PC, so with All apps on they go offline. Allowing them needs administrator permission once.",
+        S.jobs.store.running ? h("span", { class: "row muted small" }, h("span", { class: "spinner" }), "Waiting for Windows")
+          : h("button", { class: "btn", onclick: () => storeFlow(!allowed) }, allowed ? "Undo" : "Allow")));
+    }
     conn.push(h("div", { class: "setting" }, h("details", { class: "more grow" }, h("summary", {}, "How Bypass connects"),
       h("div", { class: "inner methods" },
         [["Direct", "If a site isn't blocked, the app connects to it normally."],
@@ -511,6 +520,20 @@ function renderSettings() {
       h("button", { class: "btn", onclick: quitApp }, "Close Bypass"))));
     return out;
   });
+}
+
+async function storeFlow(allow) {
+  if (!allow) { act("store-apps", { on: false }); return; }
+  const ok = await dialog({
+    title: "Let Microsoft Store apps use Bypass?",
+    body: [h("p", {}, "Store apps (Microsoft Store, Xbox, Mail, Netflix and others) are isolated by Windows: they may not connect to programs on this PC. With All apps on, the Windows proxy setting points at Bypass on this PC, so they can't connect at all."),
+      h("ul", {},
+        h("li", {}, "Windows asks for administrator permission once."),
+        h("li", {}, "Bypass lifts that isolation only for connections to this PC (Windows' own CheckNetIsolation tool). It doesn't change anything else."),
+        h("li", {}, "Undo it any time here; uninstalling Bypass undoes it too."))],
+    buttons: [{ label: "Cancel", value: null }, { label: "Continue", value: "ok", primary: true }],
+  });
+  if (ok) act("store-apps", { on: true });
 }
 
 async function relayFlow(turnOn) {

@@ -186,6 +186,11 @@ def _undo_changes(out=print):
     if winrelay.off(winlaunch.state_dir(), out=out) != 0:
         out("bypass: the relay certificate could not be removed; see above.")
     try:
+        from . import winstore
+        winstore.undo(winlaunch.state_dir())     # only the Store-app exemptions Bypass added
+    except OSError:
+        pass
+    try:
         from .gui import desktop
         desktop.signin_set(False)
     except OSError:

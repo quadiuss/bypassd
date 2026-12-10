@@ -96,7 +96,7 @@ class App:
         self.manager = Manager(sd)
         self.manager.after_force = self._after_force
         self.extra_flags = list(extra_flags or [])
-        self.jobs = {k: Job() for k in ("checks", "test", "report", "relay", "browse")}
+        self.jobs = {k: Job() for k in ("checks", "test", "report", "relay", "browse", "store")}
         self.reports = set()
         self._catalog, self._catalog_at = [], 0
         self._pending_recent = {}
@@ -209,6 +209,7 @@ class App:
             if (IS_WINDOWS or self.reg is not None) and any(a["id"] == "steam" for a in self.catalog())
             else None,
             "relay": self.relay_state(),
+            "store_apps": self.store_state(),
             "jobs": {k: j.to_dict() for k, j in self.jobs.items()},
             "activity": list(self.manager.activity)[-60:],
             "windowed": self.window is not None,
@@ -259,6 +260,9 @@ class App:
                     "scope": info["scope"]}
         is_system = spec.get("hold") or spec.get("scope") == "system"
         if is_system and not b.get("consent") and spec["key"] not in self.prefs["system_ok"]:
+            if spec.get("hold") and self.store_state() in ("off", "partly"):
+                scope_text += (" Microsoft Store apps (Store, Xbox, Mail...) can't reach it until you "
+                               "allow them in Settings; until then they may go offline while it's on.")
             return {"need_consent": True, "name": spec["name"], "scope_text": scope_text,
                     "key": spec["key"]}
         if is_system and b.get("remember"):
@@ -477,6 +481,40 @@ class App:
     def do_open_link(self, b):
         if not desktop.open_link(b.get("name")):
             return {"error": "Unknown link."}
+
+    _store, _store_at = None, 0
+
+    def store_state(self):
+        """Whether Microsoft Store apps may reach Bypass (checked once a minute)."""
+        if not IS_WINDOWS:
+            return None
+        job = self.jobs["store"]
+        if self._store is None or (not job.running and (time.time() - self._store_at > 60
+                                                        or (job.finished or 0) > self._store_at)):
+            from .. import winstore
+            try:
+                self._store = winstore.status(self.sd)
+            except OSError:
+                self._store = None
+            self._store_at = time.time()
+        return self._store
+
+    def do_store_apps(self, b):
+        """Let Microsoft Store apps reach Bypass (Windows asks for administrator permission)."""
+        if not IS_WINDOWS:
+            return {"error": "Only needed on Windows."}
+        on = bool(b.get("on"))
+
+        def run():
+            from .. import winstore
+            r = winstore.allow(self.sd) if on else winstore.undo(self.sd)
+            self.note("info" if r in ("allowed", "off") else "warn", {
+                "allowed": "Microsoft Store apps can now use Bypass.",
+                "off": "Microsoft Store apps are isolated again.",
+                "declined": "Windows' permission prompt was declined; nothing changed.",
+                "failed": "Windows didn't accept every change; see Help."}[r])
+            return {"result": r}
+        self.jobs["store"].start(run)
 
     def do_relay(self, b):
         """Turn the Ubisoft relay on (Windows asks to trust the certificate) or off."""

@@ -164,6 +164,25 @@ $s = Wait-For 'failed' { $x = Session $sid; if ($x.phase -eq 'done') { $x } }
 Write-Host "  $($s.state.label): $($s.state.detail)"
 if ($s.state.level -ne 'failed') { Fail "a broken program should be reported as failed" }
 
+Step "App: Microsoft Store apps may reach Bypass (one elevated step), and Undo removes only ours"
+$before = (CheckNetIsolation.exe LoopbackExempt -s | Select-String 'S-1-15-2').Count
+Write-Host "  exempted before: $before; Store apps: $(@(Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction SilentlyContinue).Count)"
+Api 'store-apps' @{ on = $true } | Out-Null
+$done = $null
+for ($i = 0; $i -lt 90; $i++) { Start-Sleep 1; $j = (Api 'state').jobs.store; if (-not $j.running -and $j.finished) { $done = $j; break } }
+if (-not $done) {
+    Write-Host "  (skipped: Windows showed a permission prompt on this machine)"
+} else {
+    Write-Host "  allow: $($done.result.result) $($done.error); status now: $((Api 'state').store_apps)"
+    if ($done.result.result -eq 'failed' -or $done.error) { Fail "store apps: $($done.result.result) $($done.error)" }
+    $mid = (CheckNetIsolation.exe LoopbackExempt -s | Select-String 'S-1-15-2').Count
+    Api 'store-apps' @{ on = $false } | Out-Null
+    for ($i = 0; $i -lt 90; $i++) { Start-Sleep 1; $j = (Api 'state').jobs.store; if (-not $j.running -and $j.finished -ne $done.finished) { break } }
+    $after = (CheckNetIsolation.exe LoopbackExempt -s | Select-String 'S-1-15-2').Count
+    Write-Host "  exempted: before $before, allowed $mid, after undo $after"
+    if ($after -ne $before) { Fail "Undo did not put the Store-app exemptions back as they were" }
+}
+
 Step "App: report"
 Api 'report' @{} | Out-Null
 $rep = Wait-For 'report' { $j = (Api 'state').jobs.report; if ($j.result) { $j.result } }
