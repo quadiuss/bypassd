@@ -386,6 +386,10 @@ class Session:
             d["state"] = {"level": "busy", "label": "Stopping",
                           "detail": f"Asking {name} to close, then turning Bypass off."
                           if not self.spec.get("hold") else "Restoring the Windows proxy setting."}
+        elif phase == "restarting":
+            d["state"] = {"level": "busy", "label": "Restarting",
+                          "detail": f"Closing the open {name} first"
+                          + (" (as Steam > Exit does; a download may need a moment)." if (self.spec.get("key") == "steam.exe") else ".")}
         elif phase in ("starting", "tor"):
             d["state"] = {"level": "busy", "label": "Starting",
                           "detail": "Connecting to Tor (this can take a minute)." if phase == "tor"

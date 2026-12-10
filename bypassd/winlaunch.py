@@ -931,6 +931,8 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
                     sys.exit(f"bypass: {SINGLE_INSTANCE[exe]} is already open through bypass (run {held},"
                              " for example the one started at sign-in).\n        Nothing to do; it is"
                              " already bypassed.")
+                if restart:
+                    link.update(phase="restarting")
                 if exe == "steam.exe" and restart:
                     print("bypass: asking the open Steam to exit (as Steam menu > Exit does)...",
                           file=sys.stderr)

@@ -200,7 +200,14 @@ class Proxy:
     def raced(self, c, ip, port, hello, name):
         """Connect with the method known for this site on this network, or race them all."""
         known = self.policy.known(name, port)
-        if known:
+        remembered_own = False
+        own = self.__dict__.setdefault("_own_ca", {})
+        if time.time() - own.get((name, port), 0) < 600:
+            # Every method just showed this site's own CA (this run, last 10 minutes): pass the
+            # app's connection through without racing again. Not stored on disk.
+            plan = [("plain", 0.0, False)]
+            known, remembered_own = None, True
+        elif known:
             # Re-check the certificate alongside the app's connection once a day, in case the
             # network started intercepting this method.
             stale = time.time() - (known.get("at") or 0) > 86400
@@ -226,6 +233,7 @@ class Proxy:
             with self._busy_lock:
                 self._busy -= 1
         if r is None:
+            own.pop((name, port), None)
             if known:
                 self.policy.unlearn(name, port)
             d = self.policy.fallback(name, ip, port)
@@ -235,6 +243,8 @@ class Proxy:
             how = "known"
             if stale:
                 self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
+        elif remembered_own:
+            how = "own CA, remembered"
         else:
             how = "raced"
             if known:
@@ -244,10 +254,11 @@ class Proxy:
                 # checked again), not remembered as a plain direct site.
                 self.policy.learn(name, port, r.strategy, ip, round(r.elapsed, 2))
         mode = "passthrough" if r.strategy == "plain" else "split"
-        if r.strategy != "plain" and "plain" not in r.failed:
+        if r.strategy != "plain" and "plain" not in r.failed and not remembered_own:
             self._recheck_direct(name, port, ip)
         if r.unverified:
             how = "own CA"
+            own[(name, port)] = time.time()
         log(f"{name}:{port} -> {mode} ({how} {r.strategy}, {r.elapsed:.2f}s)"
             + (f" [intercepted: {', '.join(r.verify_failed)}]" if r.verify_failed else ""))
         up = r.sock

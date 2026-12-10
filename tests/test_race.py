@@ -282,3 +282,28 @@ def test_race_reports_what_failed(monkeypatch):
     r = racemod.race("1.2.3.4", 443, "blocked.example", b"\x16hello",
                      plan=(("plain", 0.0), ("head8", 0.05)), timeout=2)
     assert r.strategy == "head8" and "plain" in r.failed
+
+
+def test_own_ca_is_remembered_in_memory_only(tmp_path, monkeypatch):
+    from bypassd import proxy as proxymod
+    from bypassd.policy import DEFAULTS
+    p = proxymod.Proxy(dict(DEFAULTS), str(tmp_path))
+    plans, learned = [], []
+    monkeypatch.setattr(p.policy, "learn", lambda *a, **k: learned.append(a))
+
+    def fake_race(ip, port, host, hello, plan=None, **kw):
+        plans.append(list(plan))
+        a, b = socket.socketpair()
+        b.shutdown(socket.SHUT_WR)                   # the "server" ends at once: no splice work
+        threading.Timer(0.5, b.close).start()
+        return racemod.RaceResult("plain", a, TLS_ANSWER, 0.1, ["plain", "head8"],
+                                  unverified=len(plans) == 1, failed={"plain", "head8"})
+    monkeypatch.setattr(proxymod, "race", fake_race)
+    for _ in range(2):
+        c, peer = socket.socketpair()
+        peer.shutdown(socket.SHUT_WR)                # the "app" has sent everything
+        p.raced(c, "1.2.3.4", 443, b"\x16hello", "r.msftstatic.com")
+        c.close()
+        peer.close()
+    assert plans[1] == [("plain", 0.0, False)]        # second connection: no race, no check
+    assert learned == []                             # never written to the verdicts file

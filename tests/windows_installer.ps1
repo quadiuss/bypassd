@@ -196,6 +196,17 @@ Start-Sleep 2
 Screenshot '3-home-dark'
 Api 'prefs' @{ theme = 'system' } | Out-Null
 
+Step "Window: a running app, Settings and Help as the user sees them"
+$sid = (Api 'start' @{ path = $py; args = "`"$netapp`"" }).session
+Wait-For 'test program connected' { $x = Session $sid; if ($x.state.level -in 'connected', 'alternative') { $x } } 60 | Out-Null
+Start-Sleep 3
+Screenshot '4-running'
+Api 'navigate' @{ view = 'settings' } | Out-Null; Start-Sleep 2; Screenshot '5-settings'
+Api 'navigate' @{ view = 'help' } | Out-Null; Api 'checks' @{} | Out-Null; Api 'test' @{} | Out-Null; Start-Sleep 8; Screenshot '6-help'
+Api 'navigate' @{ view = 'home' } | Out-Null
+Api 'stop' @{ id = $sid } | Out-Null
+Wait-For 'test program stopped' { $x = Session $sid; if ($x.phase -eq 'done') { $x } } 90 | Out-Null
+
 Step "Window: Edge opens through Bypass while the user's Edge AND Bypass's own (Edge) window are open"
 Start-Process msedge -ArgumentList '--no-first-run', 'about:blank' | Out-Null      # the user's Edge
 Start-Sleep 6
@@ -210,11 +221,6 @@ Write-Host "  Edge: $($s.state.label), mode $($s.mode), $(($s.counts | ConvertTo
 if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' -and $_.CommandLine -match '--app=' })) {
     Fail "restarting the user's Edge closed Bypass's own window"
 }
-Start-Sleep 4
-Screenshot '4-edge-running'
-Api 'navigate' @{ view = 'settings' } | Out-Null; Start-Sleep 2; Screenshot '5-settings'
-Api 'navigate' @{ view = 'help' } | Out-Null; Api 'checks' @{} | Out-Null; Start-Sleep 6; Screenshot '6-help'
-Api 'navigate' @{ view = 'home' } | Out-Null
 Api 'stop' @{ id = $sid } | Out-Null
 $s = Wait-For 'Edge stopped' { $x = Session $sid; if ($x.phase -eq 'done') { $x } } 90
 Write-Host "  after Stop: $($s.state.label) - $($s.state.detail)"
