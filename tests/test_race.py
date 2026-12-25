@@ -50,7 +50,7 @@ def fake_network(monkeypatch, answers, verdicts, delays=None):
 
 
 def test_intercepted_method_never_wins(monkeypatch):
-    # Direct answers fastest, but with the network's own certificate (like krunker.io on campus).
+    # Direct answers fastest, but with the network's own certificate.
     opened = fake_network(monkeypatch,
                           answers={"plain": True, "head8": True},
                           verdicts={"plain": "intercepted", "head8": True},
@@ -95,13 +95,13 @@ def test_not_a_tls_answer_does_not_win(monkeypatch):
 def test_policy_remembers_per_network_and_forgets_after_two_failures(tmp_path, monkeypatch):
     cfg = {"decoy_names": [], "rules": [], "probe_path": "/", "verdict_ttl": 600}
     p = Policy(cfg, str(tmp_path / "v.json"))
-    monkeypatch.setattr(netid, "current", lambda: "campus")
+    monkeypatch.setattr(netid, "current", lambda: "net-a")
     p.learn("apis.roblox.com", 443, "head8", "1.1.1.1", 0.3)
     assert p.known("apis.roblox.com")["via"] == "head8"
     monkeypatch.setattr(netid, "current", lambda: "home")
     assert p.known("apis.roblox.com") is None                       # not learned on this network
     assert p.known_hosts_elsewhere() == ["apis.roblox.com"]         # worth pre-warming here
-    monkeypatch.setattr(netid, "current", lambda: "campus")
+    monkeypatch.setattr(netid, "current", lambda: "net-a")
     assert p.failed("apis.roblox.com") is False                     # one reset: keep it
     assert p.known("apis.roblox.com")
     assert p.failed("apis.roblox.com") is True                      # two in a row: race again
@@ -122,7 +122,7 @@ def test_netid_is_short_and_stable():
 def test_sibling_hint_uses_same_domain_or_ip(tmp_path, monkeypatch):
     cfg = {"decoy_names": [], "rules": [], "probe_path": "/", "verdict_ttl": 600}
     p = Policy(cfg, str(tmp_path / "v.json"))
-    monkeypatch.setattr(netid, "current", lambda: "campus")
+    monkeypatch.setattr(netid, "current", lambda: "net-a")
     p.learn("apis.roblox.com", 443, "head8", "128.116.97.3")
     p.learn("games.roblox.com", 443, "head8", "128.116.97.3")
     p.learn("store.steampowered.com", 443, "tls1", "23.1.1.1")

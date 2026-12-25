@@ -516,7 +516,7 @@ def test_hints_for_ubisoft_and_apps_around_bypass(server):
          "around": ["Edge", "Chrome"]}
     hints = a.hints(d)
     assert hints[0]["action"] == "relay_on"
-    assert "Edge, Chrome still connect directly" in hints[1]["text"]
+    assert "Edge, Chrome were already open" in hints[1]["text"] and hints[1]["kind"] == "restart"
     a.relay_state = lambda: {"sites": ["dmx.upc.ubisoft.com"], "status": "ok"}
     assert len(a.hints(d)) == 1                       # the fix is on: no suggestion
 
@@ -600,3 +600,114 @@ def test_icons_only_for_tiles(server):
     for i in range(50):
         assert _req(port, f"/icon/c-{i:010d}.png")[0] == 404
     assert not getattr(a, "_icons", {})              # nothing cached for unknown ids
+
+
+# ---------------------------------------------------------------------------- the main screen
+
+def test_no_internet_is_said_plainly():
+    clock = Clock()
+    w = sessions.LogWatch(clock=clock)
+    for h in ("a.com", "b.com"):
+        w.feed(f"12:00:01 [bypassd] {h}:443 cannot resolve {h}\n")
+    assert w.state("apps", 5)[0] == "checking"            # one or two dead names prove nothing
+    w.feed("12:00:01 [bypassd] c.com:443 cannot resolve c.com\n")
+    assert w.state("apps", 5)[0] == "offline"
+    w.feed("12:00:02 [bypassd] d.com:443 -> passthrough (raced plain, 0.1s)\n")
+    assert w.state("apps", 5)[0] == "connected"
+
+
+def test_ubisoft_hint_when_the_network_forges_the_certificate(server):
+    a, *_ = server
+    w = sessions.LogWatch(clock=Clock())
+    w.feed("12:00:01 [bypassd] dmx.upc.ubisoft.com:443 -> passthrough (own CA plain, 4.2s) [intercepted: head8, plain]\n")
+    assert w.unverified_hosts() == ["dmx.upc.ubisoft.com"] and not w.failed_hosts()
+    a.relay_state = lambda: {"sites": [], "status": "off"}
+    hints = a.hints({"name": "All apps", "phase": "running", "unverified_hosts": w.unverified_hosts()})
+    assert hints[0]["action"] == "relay_on"
+
+
+def _hold(level="connected", label="Connected", phase="running", **kw):
+    return {"id": "h", "hold": True, "phase": phase, "started": 1.0, "hints": [], "name": "All apps", "scope": "system",
+            "state": {"level": level, "label": label, "detail": "why"}, **kw}
+
+
+def test_power_states(server):
+    a, *_ = server
+    assert a.power([])["state"] == "off"
+    assert a.power([_hold("busy", "Starting")])["state"] == "starting"
+    assert a.power([_hold("busy", "Stopping")])["state"] == "stopping"
+    on = a.power([_hold()])
+    assert on["state"] == "on" and "should open" in on["text"]
+    assert a.power([_hold("offline", "No internet connection")])["text"] == "why"
+    failed = a.power([_hold("failed", "Couldn't start", phase="done")])
+    assert failed["state"] == "off" and failed["error"] and failed["text"] == "why"
+    steam = {**_hold(), "hold": False, "name": "Steam"}
+    assert a.power([steam])["via"] == "Steam"
+
+
+def test_power_switch_starts_and_stops_everything(server):
+    a, port, token, _ = server
+    started, stopped = [], []
+    a.manager.start = lambda spec: started.append(spec) or type("S", (), {"id": "x"})()
+    _req(port, "/api/power", token=token, body={"on": True})
+    assert started[0]["hold"]
+    assert "already off" in json.loads(_req(port, "/api/power", token=token, body={"on": False})[1])["error"]
+    a.manager.running = lambda: [type("R", (), {"spec": {"hold": True}, "id": "x"})()]
+    a.manager.stop = stopped.append
+    try:
+        _req(port, "/api/power", token=token, body={"on": False})
+    finally:
+        del a.manager.running
+    assert stopped == ["x"]
+
+
+def test_exclusions_through_the_api(server, tmp_path):
+    a, port, token, _ = server
+    post = lambda path, body: json.loads(_req(port, "/api/" + path, token=token, body=body)[1])   # noqa: E731
+    assert post("exclude-site", {"site": "https://Portal.Example.edu/login"})["site"] == "portal.example.edu"
+    post("exclude-site", {"site": "portal.example.edu"})                    # twice: listed once
+    assert "error" in post("exclude-site", {"site": "nonsense"})
+    prog = tmp_path / ("lab.exe" if IS_WINDOWS else "lab")
+    prog.write_text("x")
+    prog.chmod(0o755)
+    exe = post("exclude-app", {"path": str(prog)})["exe"]
+    ex = json.loads(_req(port, "/api/state", token=token)[1])["exclude"]
+    assert ex["sites"] == ["portal.example.edu"] and [x["exe"] for x in ex["apps"]] == [exe]
+    assert not any(p["path"] == str(prog) for p in post("programs", {})["programs"])
+    a._network_domain = lambda: "lab.example.org"
+    assert a.exclude()["suggest"] == "lab.example.org"
+    post("exclude-site", {"site": "example.org"})
+    assert a.exclude()["suggest"] is None                                   # already covered
+    post("unexclude", {"exe": exe})
+    post("unexclude", {"site": "portal.example.edu"})
+    cfg = json.load(open(a.cfg_path))
+    assert cfg["exclude"] == {"sites": ["example.org"], "apps": []} and cfg["rules"]
+
+
+def test_closing_the_window_with_an_icon_leaves_bypass_on(tmp_path):
+    a = App(str(tmp_path / "s"), str(tmp_path / "c.json"), str(tmp_path / "g.json"))
+    ended = type("W", (), {"poll": lambda self: 0})()
+    said = []
+    a.tray = type("T", (), {"balloon": lambda self, *t: said.append(t), "stop": lambda self: None})()
+    a.window_closed = lambda now=None: True
+    a.window = ended
+    a.manager.running = lambda: ["something"]
+    a._watch_window(ended)
+    assert not a.quit_event.is_set() and a.window is None and "still on" in said[0][0]
+    a.window, a.manager.running = ended, lambda: []
+    a._watch_window(ended)
+    assert a.quit_event.is_set()                                            # nothing on: it ends
+
+
+def test_tray_menu_offers_the_opposite(tmp_path):
+    a = App(str(tmp_path / "s"), str(tmp_path / "c.json"), str(tmp_path / "g.json"))
+    assert a.tray_menu()[1][0] == "Turn on"
+    a.manager.running = lambda: [type("R", (), {"spec": {"hold": True}})()]
+    assert a.tray_menu()[1][0] == "Turn off"
+
+
+def test_page_uses_no_inline_styles_or_scripts():
+    """The security policy blocks them silently: a style that is there but never applies."""
+    base = os.path.join(ROOT, "bypassd", "gui", "static")
+    js, html = open(os.path.join(base, "app.js")).read(), open(os.path.join(base, "index.html")).read()
+    assert "style:" not in js and "style=" not in html and "<script>" not in html

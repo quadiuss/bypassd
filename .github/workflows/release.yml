@@ -146,7 +146,7 @@ jobs:
             echo "1. Download **Bypass-Setup-$VER.exe** below and double-click it."
             echo "2. Windows SmartScreen may say \"Windows protected your PC\": the installer is not"
             echo "   code-signed. Click **More info**, then **Run anyway**."
-            echo "3. Open **Bypass** from the Start menu, choose an app and press **Start**."
+            echo "3. Open **Bypass** from the Start menu, turn on the switch."
             echo
             echo "No administrator rights are needed. Installing over an older version keeps your"
             echo "settings. Remove it in Settings > Apps > Installed apps > Bypass."

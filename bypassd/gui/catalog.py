@@ -85,6 +85,13 @@ def installed():
     return out
 
 
+def nice_name(path):
+    """The name people know a program by."""
+    from .sessions import _NICE
+    exe = app_key(path)
+    return _NICE.get(exe) or {k: n for k, n in winlaunch.SINGLE_INSTANCE.items()}.get(exe) or friendly_name(path)
+
+
 def friendly_name(path):
     base = ntpath.basename(path) if IS_WINDOWS else os.path.basename(path)
     stem = base[:-4] if base.lower().endswith(".exe") else base

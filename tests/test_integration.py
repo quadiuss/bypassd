@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
+import importlib.util
 
 import pytest
 
@@ -56,7 +56,8 @@ def test_unfiltered_host_is_passthrough(state):
     r = bypass_run(state, ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
                            "--max-time", "30", "https://www.wikipedia.org/"])
     assert r.stdout.strip() == "200", r.stdout + r.stderr
-    assert "passthrough" in r.stderr
+    # a split may win one race by chance; bypass then notices that direct works too
+    assert "passthrough" in r.stderr or "works directly too" in r.stderr, r.stderr
 
 
 def test_api_steampowered_reachable_without_tor(state):
@@ -65,7 +66,8 @@ def test_api_steampowered_reachable_without_tor(state):
     r = bypass_run(state, ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "60",
                            "https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/"])
     assert r.stdout.strip() == "200", r.stdout + r.stderr
-    assert "api.steampowered.com:443 -> split" in r.stderr, r.stderr
+    # split where the network filters the name, direct where it does not
+    assert "api.steampowered.com:443 -> split" in r.stderr or "-> passthrough (raced plain" in r.stderr, r.stderr
 
 
 def test_tunnel_mode_routes_through_socks5(state, tmp_path):
@@ -159,6 +161,7 @@ def test_ipv6_local_origin_through_proxy(state, tmp_path):
     assert f"{addr}:443" in r.stderr and "passthrough" in r.stderr, r.stderr
 
 
+@pytest.mark.skipif(importlib.util.find_spec("cryptography") is None, reason="the pinned client needs cryptography")
 def test_pinned_client_works_via_split_keeps_real_certificate(state, tmp_path):
     """A certificate-pinned client needs the REAL certificate. The split path keeps it (the server's
     own key reaches the client), so the pinned client succeeds with no tunnel and no decoy."""

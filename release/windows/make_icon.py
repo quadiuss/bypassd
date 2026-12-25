@@ -57,7 +57,7 @@ def draw():
     return bg, bar, fg
 
 
-def render(layers, size):
+def render(layers, size, back=BLUE):
     """RGBA rows (top-down) at `size`, by averaging the high-resolution masks."""
     bg, bar, fg = layers
     edges = [round(i * HI / size) for i in range(size + 1)]
@@ -72,7 +72,7 @@ def render(layers, size):
             b = sum(sum(bar[y][x0:x1]) for y in range(y0, y1)) / n
             f = sum(sum(fg[y][x0:x1]) for y in range(y0, y1)) / n
             col = []
-            for c in BLUE:
+            for c in back:
                 v = c + (255 - c) * 0.45 * b       # the bar: white at 45 %
                 v = v + (255 - v) * f              # the arc and dot: white
                 col.append(int(round(v)))
@@ -110,6 +110,14 @@ def ico(images):
     return out + blobs
 
 
+def tray_icons(folder):
+    """The two notification-area icons (blue: on, grey: off), kept in the repository."""
+    layers = draw()
+    for name, back in (("tray-on.ico", BLUE), ("tray-off.ico", (0x6B, 0x6F, 0x76))):
+        with open(f"{folder}/{name}", "wb") as fh:
+            fh.write(ico([(s, dib(render(layers, s, back), s)) for s in (16, 20, 24, 32, 48)]))
+
+
 def main(path):
     layers = draw()
     images = []
@@ -124,4 +132,7 @@ def main(path):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--tray"]:
+        tray_icons(sys.argv[2])
+        sys.exit(0)
     main(sys.argv[1] if len(sys.argv) > 1 else "bypass.ico")

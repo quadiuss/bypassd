@@ -18,6 +18,7 @@ import time
 
 from . import sni as sniparse
 from .ca import LeafIssuer
+from .exclusions import Exclusions, is_local
 from .policy import Decision, Policy, load_config, match_rule
 from .race import DEFAULT_PLAN, race
 from .probe import (SPLIT_STRATEGIES, _mark, cert_matches, is_hello_retry, relay_context,
@@ -136,6 +137,7 @@ class Proxy:
     def __init__(self, cfg, state_dir):
         self.cfg = cfg
         self._busy, self._busy_lock = 0, threading.Lock()   # app connections racing right now
+        self.exclusions = Exclusions(cfg.get("exclude"))      # sites and programs left alone
         self.policy = Policy(cfg, os.path.join(state_dir, "verdicts.json"))
         self.leaves = LeafIssuer(os.path.join(state_dir, "ca", "ca.crt"),
                                  os.path.join(state_dir, "ca", "ca.key"),
@@ -162,6 +164,48 @@ class Proxy:
             except OSError:
                 pass
 
+    def client_program(self, _c):
+        return None                     # only the front proxy can tell (see FrontProxy)
+
+    def leave_alone(self, ip, name, c):
+        """Why this connection goes straight out untouched, or None. A site the user listed as
+        blocked is handled even at a local address (some filters answer from one)."""
+        self.exclusions.refresh()
+        if name and self.exclusions.site(name):
+            return "excluded site"
+        if is_local(ip) and not (name and match_rule(self.cfg, name)):
+            return "local network"
+        app = self.client_program(c)
+        return f"excluded app: {app}" if app else None
+
+    def direct(self, c, ip, port, hello, host):
+        """The app's own connection, untouched, whatever the answer: the app judges it."""
+        first = b""
+        try:
+            up = dial(ip, port, timeout=10)
+        except OSError as e:
+            log(f"{host}:{port} unreachable ({type(e).__name__})")
+            return
+        try:
+            up.sendall(hello)
+            up.settimeout(15)
+            first = up.recv(65536)
+        except OSError:
+            pass
+        if not first:
+            log(f"{host}:{port} unreachable: closed before the server answered")
+            up.close()
+            return
+        up.settimeout(None)
+        try:
+            c.sendall(first)
+            t = threading.Thread(target=pipe, args=(up, c), daemon=True)
+            t.start()
+            pipe(c, up)
+            t.join()
+        finally:
+            up.close()
+
     def route(self, c, ip, port, hint=None):
         """Pick and run the method for one TLS flow to ip:port. `hint` is the name the client
         asked for (SOCKS5/CONNECT front end); the ClientHello's SNI wins when present.
@@ -186,6 +230,11 @@ class Proxy:
             # The 30 s limit is only for reading the ClientHello. A spliced connection may sit
             # idle for minutes (keep-alive, websockets) and must keep working afterwards.
             c.settimeout(None)
+            why = self.leave_alone(ip, name, c)
+            if why:
+                log(f"{host}:{port} -> passthrough ({why})")
+                self.direct(c, ip, port, hello, host)
+                return
             rule = match_rule(self.cfg, host) if name else None
             if hello[:1] != b"\x16" or not name:
                 self.dispatch(c, Decision("passthrough", reason="not TLS or no name"), ip, port,
@@ -203,8 +252,8 @@ class Proxy:
         remembered_own = False
         own = self.__dict__.setdefault("_own_ca", {})
         seen_at, seen_via = own.get((name, port), (0, None))
-        if time.time() - seen_at < 600:
-            # Every method just showed this site's own CA (this run, last 10 minutes): pass the
+        if time.time() - seen_at < 120:
+            # Every method just showed this site's own CA (this run, last 2 minutes): pass the
             # app's connection through the same way without racing again. Not stored on disk.
             plan = [(seen_via, 0.0, False)]
             known, remembered_own = None, True
@@ -238,6 +287,13 @@ class Proxy:
             if known:
                 self.policy.unlearn(name, port)
             d = self.policy.fallback(name, ip, port)
+            if d.mode == "unreachable":
+                # Refusing helps nobody. The check may be what failed, not the site: a server
+                # with old TLS or client certificates (common on internal sites) works in the
+                # app but not in bypass's own test. Hand the app its plain connection.
+                log(f"{name}:{port} -> passthrough (unverified: no method passed the check)")
+                self.direct(c, ip, port, hello, name)
+                return
             self.dispatch(c, d, ip, port, hello, name, name, " (race found nothing)")
             return
         if known and r.unverified:
@@ -449,7 +505,7 @@ class Proxy:
 
         up_raw = dial(edge_ip, port)
         # The app can no longer see the server's certificate, so the relay checks it: the
-        # public roots, and the REAL name (the network may forge certificates, as IISc does).
+        # public roots, and the REAL name (the network may forge certificates).
         try:
             up = relay_context().wrap_socket(up_raw, server_hostname=decoy_sni or None)
             good = cert_matches(up.getpeercert(), host)

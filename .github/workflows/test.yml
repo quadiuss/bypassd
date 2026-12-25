@@ -10,8 +10,10 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pytest
-      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py tests/test_relay.py tests/test_gui.py tests/test_race.py
-      - name: Build the student bundles
+      - run: python -m pytest -q tests/test_units.py tests/test_cli.py tests/test_windows.py tests/test_pkt.py tests/test_hops.py tests/test_relay.py tests/test_gui.py tests/test_race.py tests/test_exclusions.py tests/test_diagnose.py
+      - name: Build the bundles
+        env:
+          BYPASS_EXCLUDE_SITES: ${{ vars.BYPASS_EXCLUDE_SITES }}   # optional: sites excluded from the start
         run: release/build-bundles.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -29,7 +31,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pytest .
       - name: Unit tests (fake registry)
-        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py tests/test_relay.py tests/test_gui.py tests/test_race.py
+        run: python -m pytest -q tests/test_windows.py tests/test_pkt.py tests/test_relay.py tests/test_gui.py tests/test_race.py tests/test_exclusions.py tests/test_diagnose.py
       - name: bypass help / doctor
         run: |
           bypass help

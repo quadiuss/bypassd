@@ -1,5 +1,6 @@
 """Start the Bypass desktop app:   pythonw -m bypassd.gui   (the Start-menu shortcut)
 
+    --background    no window: turn Bypass on, with its icon by the clock (at sign-in)
     --no-window     serve only and print the address (tests, or to open it yourself)
     --quit          ask a running Bypass app to stop its sessions and close (installer)
 One app runs per user: starting it again opens another window of the running one.
@@ -76,7 +77,15 @@ def main(argv=None):
             time.sleep(1)
         return 1
     if inst:
-        _call(inst, "show", {})
+        if "--background" in argv:
+            return 0                    # already here
+        if IS_WINDOWS:
+            try:                        # let the running app come to the front
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            except (AttributeError, OSError):
+                pass
+        _call(inst, "show", {}, timeout=20)
         return 0
 
     from . import desktop
@@ -99,9 +108,13 @@ def main(argv=None):
             if sys.stdout:
                 print(app.url, flush=True)
         else:
-            app.window = desktop.open_window(app.window_url(), os.path.join(sd, "gui-window"))
-            if app.window is not None:
-                threading.Thread(target=app._watch_window, daemon=True).start()
+            if IS_WINDOWS and desktop.signin_get():
+                desktop.signin_set(True)        # the command may be from an older version
+            tray = app.start_tray()
+            if "--background" in argv and tray:
+                app.do_power({"on": True})
+            else:
+                app.open_or_focus()
         app.quit_event.wait()
     except KeyboardInterrupt:
         app.shutdown(stop_sessions=True)

@@ -1,5 +1,5 @@
-"""A short identity for "the network this machine is on", so verdicts learned on campus Wi-Fi
-are not used at home and the other way round.
+"""A short identity for "the network this machine is on", so verdicts learned on one Wi-Fi
+are not used on another.
 
 Built from the default gateway's address and the /16 of the local address used to reach
 the internet. Works the same inside bypass's private network (pasta copies both from the host).

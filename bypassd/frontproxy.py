@@ -6,6 +6,7 @@ the transparent proxy (direct, split, Tor), so the behaviour is the same; only t
 reaches the proxy differs.
 """
 import ipaddress
+import re
 import socket
 import struct
 import sys
@@ -40,6 +41,26 @@ def resolve(host, port):
 
 
 _RESOLVED = {}
+
+
+def dial_any(host, ip, port):
+    """Connect to `ip`; if it does not answer, try the name's other addresses, as a program
+    connecting by itself would."""
+    try:
+        return dial(ip, port, timeout=8)
+    except OSError as first:
+        try:
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except OSError:
+            raise first from None
+        others = list(dict.fromkeys(i[4][0] for i in infos if i[4][0] != ip))
+        others.sort(key=lambda a: ":" in a)
+        for other in others[:2]:
+            try:
+                return dial(other, port, timeout=6)
+            except OSError:
+                continue
+        raise first from None
 
 
 def _recv_exact(c, n):
@@ -142,7 +163,8 @@ class FrontProxy(Proxy):
         if not target.lower().startswith("http://"):
             c.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return False
-        hostport, _, path = target[7:].partition("/")
+        hostport, path = re.match(r"([^/?#]*)(.*)", target[7:], re.S).groups()
+        path = path if path.startswith("/") else "/" + path      # http://host?query is allowed
         host, port = _split_hostport(hostport, 80)
         hdr = _Headers(headers)
         try:
@@ -157,7 +179,7 @@ class FrontProxy(Proxy):
 
         def connect():
             try:
-                s = dial(ip, port)
+                s = dial_any(host, ip, port)
             except OSError as e:
                 log(f"{host}:{port} connect failed: {type(e).__name__}")
                 c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -172,10 +194,12 @@ class FrontProxy(Proxy):
         client_close = hdr.wants_close(version)
         upgrade = "upgrade" in hdr.get("connection", "").lower() and hdr.get("upgrade")
         kept = [h for h in headers if not h.lower().startswith(("proxy-connection:", "proxy-authorization:",
-                                                                  "host:"))]
-        req = "\r\n".join([f"{method} /{path} {version}", f"Host: {hostport}", *kept]) + "\r\n\r\n"
+                                                                  "host:", "expect:"))]
+        req = "\r\n".join([f"{method} {path} {version}", f"Host: {hostport}", *kept]) + "\r\n\r\n"
         has_body = ("chunked" in hdr.get("transfer-encoding").lower()
                     or hdr.get("content-length", "0") not in ("", "0"))
+        if has_body and "100-continue" in hdr.get("expect").lower():
+            c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")       # it waits for this before the body
         try:
             up.sendall(req.encode("latin1"))
             _copy_body(rd, up, hdr, request=True)
@@ -218,6 +242,16 @@ class FrontProxy(Proxy):
 
     # ------------------------------------------------------------------ routing
 
+    def client_program(self, c):
+        """The listed (excluded) program this connection comes from, or None. Windows only."""
+        if not self.exclusions.apps:
+            return None
+        from . import wintcp
+        try:
+            return wintcp.excluded_client(c.getpeername()[1], self.listen_port, self.exclusions)
+        except (OSError, AttributeError):
+            return None
+
     def _connect(self, c, host, port, ok, fail, early=b""):
         try:
             ip = resolve(host, port)
@@ -233,14 +267,15 @@ class FrontProxy(Proxy):
             ipaddress.ip_address(host)
         except ValueError:
             hint = host.lower().rstrip(".")
-        if port not in TLS_PORTS:
+        why = self.leave_alone(ip, hint, c) or (None if port in TLS_PORTS else "not a TLS port")
+        if why:
             try:
-                up = dial(ip, port)
+                up = dial_any(host, ip, port)
             except OSError as e:
                 log(f"{host}:{port} connect failed: {type(e).__name__}")
                 c.sendall(fail)
                 return
-            log(f"{host}:{port} -> passthrough (not a TLS port)")
+            log(f"{host}:{port} -> passthrough ({why})")
             c.sendall(ok)
             if early:
                 up.sendall(early)

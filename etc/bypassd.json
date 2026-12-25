@@ -55,5 +55,9 @@
     "cdn.steamstatic.com",
     "shared.steamstatic.com",
     "krunker.io"
-  ]
+  ],
+  "exclude": {
+    "sites": [],
+    "apps": []
+  }
 }

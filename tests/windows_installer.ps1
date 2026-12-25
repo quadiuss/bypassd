@@ -146,6 +146,52 @@ foreach ($n in 'ProxyEnable', 'ProxyServer', 'AutoConfigURL', 'AutoDetect') {
 }
 Write-Host "  Windows proxy setting restored exactly"
 
+Step "App: the switch, and what is excluded from it"
+Api 'prefs' @{ developer = $true } | Out-Null
+function Power($state) { Wait-For "power $state" { $p = (Api 'state').power; if ($p.state -eq $state) { $p } } 90 }
+function Hold-Log {
+    $h = (Api 'state').sessions | Where-Object { $_.hold -and $_.folder } | Sort-Object started | Select-Object -Last 1
+    Get-Content (Join-Path $h.folder 'proxy.log') -ErrorAction SilentlyContinue
+}
+function Overrides { (Get-ItemProperty $inet).ProxyOverride -split ';' }
+Set-ItemProperty $inet ProxyOverride 'intranet.example;<local>'       # an exception of the user's own
+Api 'exclude-site' @{ site = 'https://Portal.Example.net/login' } | Out-Null
+$r = Api 'power' @{ on = $true }
+if ($r.error) { Fail "power on: $($r.error)" }
+$p = Power 'on'
+Write-Host "  on: $($p.text)"
+if ((Proxy-Server) -notmatch '^127\.0\.0\.1:\d+$') { Fail "the switch did not set the proxy" }
+foreach ($e in 'intranet.example', 'portal.example.net', '*.portal.example.net') { if ((Overrides) -notcontains $e) { Fail "$e missing from the exceptions: $(Overrides)" } }
+Api 'exclude-site' @{ site = 'late.example.net' } | Out-Null
+Wait-For 'a site excluded while on' { (Overrides) -contains 'late.example.net' } 15 | Out-Null
+$client = Start-Process $py -ArgumentList "`"$netapp`"" -PassThru -WindowStyle Hidden
+Wait-For 'the program goes through Bypass' { (Hold-Log) -match 'example\.com:443 -> ' } 40 | Out-Null
+$image = (Get-Process -Id $client.Id).Path
+Api 'exclude-app' @{ path = $image } | Out-Null
+$line = Wait-For 'the program is recognised and left alone' { (Hold-Log) -match 'excluded app' | Select-Object -First 1 } 40
+Write-Host "  $line"
+if ((Api 'state').exclude.apps.Count -ne 1) { Fail "excluded apps not listed" }
+Stop-Process -Id $client.Id -Force
+$open = (Api 'programs' @{}).programs
+Write-Host "  open programs offered: $(($open | ForEach-Object name) -join ', ')"
+Api 'unexclude' @{ exe = (Split-Path $image -Leaf).ToLower() } | Out-Null
+Api 'unexclude' @{ site = 'late.example.net' } | Out-Null
+Api 'unexclude' @{ site = 'portal.example.net' } | Out-Null
+if ((Api 'power' @{ on = $false }).error) { Fail "power off" }
+Power 'off' | Out-Null
+$k = Get-ItemProperty $inet
+if ($k.ProxyOverride -ne 'intranet.example;<local>') { Fail "the user's exceptions were not restored: $($k.ProxyOverride)" }
+if ("$($k.ProxyServer)" -ne "$($userProxyBefore.ProxyServer)" -or $k.ProxyEnable -ne $userProxyBefore.ProxyEnable) { Fail "proxy setting not restored" }
+if ($null -eq $userProxyBefore.ProxyOverride) { Remove-ItemProperty $inet ProxyOverride } else { Set-ItemProperty $inet ProxyOverride $userProxyBefore.ProxyOverride }
+
+Step "App: diagnose a site"
+Api 'diagnose' @{ site = 'example.com' } | Out-Null
+$d = Wait-For 'diagnosis' { $j = (Api 'state').jobs.diagnose; if (-not $j.running -and $j.result.verdict) { $j.result } } 60
+$d.steps | ForEach-Object { Write-Host "  [$($_.state)] $($_.title): $($_.text)" }
+Write-Host "  $($d.verdict): $($d.headline)"
+if ($d.verdict -ne 'open') { Fail "example.com is open here, got $($d.verdict)" }
+Api 'prefs' @{ developer = $false } | Out-Null
+
 Step "App: a session killed outright leaves the setting; the app offers to restore it"
 $sid = (Api 'start' @{ app_id = 'everything'; consent = $true }).session
 $s = Wait-For 'running' { $x = Session $sid; if ($x.phase -eq 'running' -and $x.port) { $x } }
@@ -204,24 +250,48 @@ Start-Process $lnk
 $edge = Wait-For 'app window' { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' -and $_.CommandLine -match '--app=' } } 40
 Write-Host "  window process: $($edge[0].Name)"
 Start-Sleep 8
-Screenshot '1-first-run'
+Screenshot '1-off'
 $inst = Get-Content "$env:LOCALAPPDATA\bypassd\gui-instance.json" | ConvertFrom-Json
 $script:base = "http://127.0.0.1:$($inst.port)"; $script:token = $inst.token
-Api 'prefs' @{ first_run_done = $true } | Out-Null
+Api 'exclude-site' @{ site = 'library.example.edu' } | Out-Null
+Api 'power' @{ on = $true } | Out-Null
+Power 'on' | Out-Null
 Start-Sleep 3
-Screenshot '2-home'
+Screenshot '2-on'
 Api 'prefs' @{ theme = 'dark' } | Out-Null
 Start-Sleep 2
-Screenshot '3-home-dark'
+Screenshot '3-on-dark'
 Api 'prefs' @{ theme = 'system' } | Out-Null
 
-Step "Window: a running app, Settings and Help as the user sees them"
+Step "Window: closing it leaves Bypass on (icon by the clock); a second start opens it again"
+$windows = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' -and $_.CommandLine -match '--app=' } }
+function Close-Window {
+    Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '^Bypass' } | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+    Wait-For 'the window to close' { -not (& $windows) } 30 | Out-Null
+}
+Close-Window
+Start-Sleep 5
+Screenshot '4-closed-still-on'
+if ((Api 'state').power.state -ne 'on') { Fail "closing the window turned Bypass off" }
+if ((Proxy-Server) -notmatch '127\.0\.0\.1') { Fail "the proxy setting is gone after closing the window" }
+Start-Process $lnk
+Wait-For 'window again' $windows 40 | Out-Null
+Start-Sleep 5
+if (@(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -match 'bypassd.gui' }).Count -ne 1) { Fail "a second app process" }
+Api 'power' @{ on = $false } | Out-Null
+Power 'off' | Out-Null
+Api 'unexclude' @{ site = 'library.example.edu' } | Out-Null
+
+Step "Window: a running app, Settings and developer mode as the user sees them"
+Api 'navigate' @{ view = 'settings' } | Out-Null; Start-Sleep 2; Screenshot '5-settings'
+Api 'prefs' @{ developer = $true } | Out-Null
+Api 'navigate' @{ view = 'apps' } | Out-Null
 $sid = (Api 'start' @{ path = $py; args = "`"$netapp`"" }).session
 Wait-For 'test program connected' { $x = Session $sid; if ($x.state.level -in 'connected', 'alternative') { $x } } 60 | Out-Null
 Start-Sleep 3
-Screenshot '4-running'
-Api 'navigate' @{ view = 'settings' } | Out-Null; Start-Sleep 2; Screenshot '5-settings'
-Api 'navigate' @{ view = 'help' } | Out-Null; Api 'checks' @{} | Out-Null; Api 'test' @{} | Out-Null; Start-Sleep 8; Screenshot '6-help'
+Screenshot '6-dev-apps'
+Api 'navigate' @{ view = 'logs' } | Out-Null; Start-Sleep 2; Screenshot '7-dev-logs'
+Api 'navigate' @{ view = 'diagnose' } | Out-Null; Api 'checks' @{} | Out-Null; Api 'diagnose' @{ site = 'example.com' } | Out-Null; Start-Sleep 10; Screenshot '8-dev-diagnose'
 Api 'navigate' @{ view = 'home' } | Out-Null
 Api 'stop' @{ id = $sid } | Out-Null
 Wait-For 'test program stopped' { $x = Session $sid; if ($x.phase -eq 'done') { $x } } 90 | Out-Null
@@ -252,6 +322,23 @@ if (@($apps).Count -ne 1) { Fail "expected one app process, found $(@($apps).Cou
 & "$app\python\python.exe" -m bypassd.gui --quit
 Start-Sleep 3
 if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' }) { Fail "the window stayed open after quit" }
+
+Step "Sign-in start: on, with only the icon; quitting restores the setting"
+Start-Process "$app\python\pythonw.exe" -ArgumentList '-m', 'bypassd.gui', '--background' -WorkingDirectory $app
+$inst = Wait-For 'the background app' { $i = Get-Content "$env:LOCALAPPDATA\bypassd\gui-instance.json" -ErrorAction SilentlyContinue | ConvertFrom-Json; if ($i.port) { $i } }
+$script:base = "http://127.0.0.1:$($inst.port)"; $script:token = $inst.token
+Power 'on' | Out-Null
+if (& $windows) { Fail "a window opened at sign-in" }
+& "$app\python\python.exe" -m bypassd.gui --quit
+if ($LASTEXITCODE -ne 0) { Fail "the background app did not quit" }
+if ((Proxy-Server) -match '127\.0\.0\.1') { Fail "quit left the proxy setting" }
+
+Step "Window: closed while off, the app ends by itself"
+Start-Process $lnk
+Wait-For 'window' $windows 40 | Out-Null
+Start-Sleep 6
+Close-Window
+Wait-For 'the app to end' { -not (Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -match 'bypassd.gui' }) } 40 | Out-Null
 
 # ================================================================= upgrade, uninstall, reinstall
 Step "Upgrade in place (install again over the running-free install)"

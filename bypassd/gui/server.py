@@ -96,7 +96,7 @@ class App:
         self.manager = Manager(sd)
         self.manager.after_force = self._after_force
         self.extra_flags = list(extra_flags or [])
-        self.jobs = {k: Job() for k in ("checks", "test", "report", "relay", "browse", "store")}
+        self.jobs = {k: Job() for k in ("checks", "test", "report", "relay", "browse", "store", "diagnose")}
         self.reports = set()
         self._catalog, self._catalog_at = [], 0
         self._pending_recent = {}
@@ -105,6 +105,9 @@ class App:
         self.url = None                 # with the token: tests and --no-window only
         self.base, self.token = None, None
         self.nonces = set()
+        self.tray = None
+        self._lock = threading.Lock()       # one state at a time (two windows may be open)
+        self._extra_icons = {}              # icon id -> program path, for the exclusion list
 
     def note(self, level, text):
         self.manager.note(level, text)
@@ -146,7 +149,8 @@ class App:
     def hints(self, d):
         """Suggestions for one session, from what its proxy and connection list show."""
         out = []
-        if any(h.endswith(UBISOFT) for h in d.get("failed_hosts", [])) and self.windows_like():
+        seen = [*d.get("failed_hosts", []), *d.get("unverified_hosts", [])]
+        if any(h.endswith(UBISOFT) for h in seen) and self.windows_like():
             relay = self.relay_state() or {}
             if relay.get("status") != "ok":
                 out.append({"text": "Ubisoft Connect can't reach its server on this network. The "
@@ -155,9 +159,9 @@ class App:
         around = [a for a in d.get("around") or [] if a.lower() != (d.get("name") or "").lower()]
         if around and d["phase"] != "done":
             names = ", ".join(around[:3]) + (" and others" if len(around) > 3 else "")
-            out.append({"text": f"{names} still connect{'s' if len(around) == 1 else ''} directly. "
-                                "Apps that were open before you started Bypass keep their old "
-                                "connections: restart them to use Bypass."})
+            out.append({"text": f"{names} {'was' if len(around) == 1 else 'were'} already open. "
+                                f"Restart {'it' if len(around) == 1 else 'them'} to use Bypass.",
+                        "kind": "restart"})
         return out
 
     # ------------------------------------------------------------------ state
@@ -179,10 +183,71 @@ class App:
             self._relay_at = time.time()
         return self._relay
 
+    def power(self, sessions):
+        """The one switch: is everything on, and does it work? In words for the main screen."""
+        if not self.windows_like():
+            return {"available": False}
+        live = next((s for s in sessions if s["hold"] and s["phase"] != "done"), None)
+        if live:
+            level, label = live["state"]["level"], live["state"]["label"]
+            state, text = "on", "Blocked apps and websites should open now."
+            if level == "busy":
+                state = "stopping" if label == "Stopping" else "starting"
+                text = "Putting your settings back." if state == "stopping" else live["state"]["detail"]
+            elif level in ("offline", "problem"):
+                text = live["state"]["detail"]
+            return {"available": True, "state": state, "session": live["id"], "level": level, "text": text,
+                    "since": live["started"], "hints": live["hints"]}
+        via = next((s for s in sessions if not s["hold"] and s["phase"] != "done" and s["scope"] == "system"), None)
+        if via:
+            return {"available": True, "state": "on", "via": via["name"], "session": via["id"],
+                    "level": via["state"]["level"], "since": via["started"], "hints": [],
+                    "text": f"On while {via['name']} is running."}
+        last = next((s for s in reversed(sessions) if s["hold"]), None)
+        if last and last["state"]["level"] == "failed":
+            return {"available": True, "state": "off", "error": True, "session": last["id"], "hints": [],
+                    "text": last["state"]["detail"]}
+        return {"available": True, "state": "off", "hints": [],
+                "text": "Turn it on to open blocked apps and websites."}
+
+    def exclude(self):
+        """The exclusion list as shown: apps with their icon, sites, and one suggestion."""
+        try:
+            with open(self.cfg_path, encoding="utf-8") as fh:
+                ex = json.load(fh).get("exclude") or {}
+        except (OSError, ValueError, AttributeError):
+            ex = {}
+        apps = []
+        for a in ex.get("apps") or []:
+            if isinstance(a, dict) and a.get("exe"):
+                apps.append({"exe": a["exe"], "name": a.get("name") or a["exe"], "icon": self._icon_for(a.get("path"))})
+        sites = [s for s in ex.get("sites") or [] if isinstance(s, str)]
+        domain = self._network_domain()
+        taken = domain and any(domain == s or domain.endswith("." + s) for s in sites)
+        return {"apps": apps, "sites": sites, "suggest": None if taken else domain}
+
+    _domain, _domain_at = None, 0
+
+    def _network_domain(self):
+        if time.time() - self._domain_at > 60:
+            self._domain, self._domain_at = desktop.network_domain(), time.time()
+        return self._domain
+
+    def _icon_for(self, path):
+        if not path or not IS_WINDOWS:
+            return None
+        key = custom_id(path, "")
+        self._extra_icons[key] = path
+        return f"/icon/{key}.png"
+
     def state(self):
+        with self._lock:
+            return self._state()
+
+    def _state(self):
         self.last_poll = time.time()
         p = self.prefs.data
-        sessions = self.manager.list()
+        sessions = self.manager.list(full=p["developer"])
         for d in sessions:
             d["hints"] = self.hints(d)
             entry = self._pending_recent.get(d["id"])
@@ -200,8 +265,11 @@ class App:
                           "via": next((s["name"] for s in sessions if not s["hold"] and s["phase"] != "done"
                                        and s["scope"] == "system"), None)}
                          if self.windows_like() else {"available": False}),
+            "power": self.power(sessions),
+            "exclude": self.exclude(),
+            "tray": self.tray is not None,
             "nav": self.nav,
-            "prefs": {k: p[k] for k in ("theme", "remember_recent", "tor", "first_run_done")},
+            "prefs": {k: p[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done")},
             "tor_available": checks.tor_available(),
             "leftover_proxy": checks.leftover_proxy(self.sd, self.reg),
             "signin": desktop.signin_get(self.reg) if (IS_WINDOWS or self.reg is not None) else None,
@@ -222,6 +290,102 @@ class App:
         if fn is None:
             raise LookupError(action)
         return fn(body) or {}
+
+    def do_power(self, b):
+        """The switch. The page says what it does (it uses the Windows proxy setting), so
+        turning it on is the consent."""
+        if b.get("on"):
+            return self.do_start({"app_id": "everything", "consent": True})
+        live = [s for s in self.manager.running() if s.spec.get("hold")]
+        if not live:
+            return {"error": "Bypass is already off."}
+        for s in live:
+            self.manager.stop(s.id)
+
+    # ---- exclusions: kept in config.json, where the command line and running sessions read them
+
+    def _change_exclude(self, change):
+        from .. import cli
+        with self._lock:
+            cfg = cli.raw_config(self.cfg_path)
+            ex = cfg.get("exclude")
+            ex = ex if isinstance(ex, dict) else {}
+            ex = {"sites": list(ex.get("sites") or []), "apps": list(ex.get("apps") or [])}
+            change(ex)
+            cfg["exclude"] = ex
+            cli.save_config(self.cfg_path, cfg)
+
+    def do_exclude_site(self, b):
+        from ..exclusions import normalise_site
+        try:
+            site = normalise_site(b.get("site"))
+        except ValueError as e:
+            return {"error": str(e)}
+
+        def change(ex):
+            if site not in ex["sites"]:
+                ex["sites"].append(site)
+        self._change_exclude(change)
+        self.note("info", f"{site} skips Bypass from now on.")
+        return {"site": site}
+
+    def do_exclude_app(self, b):
+        path = b.get("path")
+        why = catalog.validate_path(path)
+        if why:
+            return {"error": why}
+        exe = catalog.app_key(path) if not IS_WINDOWS else os.path.basename(path).lower()
+        name = catalog.nice_name(path)
+
+        def change(ex):
+            ex["apps"] = [a for a in ex["apps"] if isinstance(a, dict) and a.get("exe") != exe]
+            ex["apps"].append({"exe": exe, "name": name, "path": os.path.abspath(path)})
+        self._change_exclude(change)
+        self.note("info", f"{name} skips Bypass from now on.")
+        return {"exe": exe}
+
+    def do_unexclude(self, b):
+        site, exe = b.get("site"), b.get("exe")
+
+        def change(ex):
+            ex["sites"] = [s for s in ex["sites"] if s != site]
+            ex["apps"] = [a for a in ex["apps"] if isinstance(a, dict) and a.get("exe") != exe]
+        self._change_exclude(change)
+
+    def do_programs(self, _b):
+        """Programs to pick from for an exclusion: known apps found here, then what is open."""
+        have = {a["exe"] for a in self.exclude()["apps"]}
+        out, seen = [], set()
+        found = [{"exe": os.path.basename(a["path"]).lower() if not IS_WINDOWS else winlaunch.ntpath.basename(a["path"]).lower(),
+                  "path": a["path"], "name": a["name"]} for a in self.catalog()]
+        for p in found + desktop.open_programs():
+            if p["exe"] in seen or p["exe"] in have:
+                continue
+            seen.add(p["exe"])
+            out.append({"name": p.get("name") or catalog.nice_name(p["path"]), "path": p["path"],
+                        "icon": self._icon_for(p["path"])})
+        return {"programs": sorted(out, key=lambda p: p["name"].lower())}
+
+    def do_diagnose(self, b):
+        """Developer mode: how does this network treat a site?"""
+        from .. import diagnose
+        from ..exclusions import normalise_site
+        try:
+            site = normalise_site(b.get("site"))
+        except ValueError as e:
+            return {"error": str(e)}
+        if self.jobs["diagnose"].running:
+            return {"error": "A test is still running."}
+        steps = []
+        self.jobs["diagnose"].result = {"host": site, "steps": steps}
+        self.jobs["diagnose"].start(lambda: diagnose.diagnose(site, progress=steps.append))
+
+    def do_open_logs(self, b):
+        s = self.manager.sessions.get(b.get("id"))
+        folder = s and s.status.get("run_dir")
+        if not folder or not os.path.isdir(folder):
+            return {"error": "That session has no log folder."}
+        desktop.reveal(os.path.join(folder, "proxy.log"))
 
     def do_start(self, b):
         app_id, path = b.get("app_id"), b.get("path")
@@ -343,7 +507,7 @@ class App:
 
     def do_navigate(self, b):
         """Show a screen of the app (a second start from the Start menu, and the tests)."""
-        if b.get("view") in ("home", "settings", "help"):
+        if b.get("view") in ("home", "apps", "logs", "diagnose", "settings"):
             self.nav = {"view": b["view"], "seq": (self.nav or {}).get("seq", 0) + 1}
 
     nav = None
@@ -352,10 +516,11 @@ class App:
         """PNG of a tile's program icon (cached), or None."""
         cache = self.__dict__.setdefault("_icons", {})
         t = (getattr(self, "_tiles", None) or {}).get(tile_id)
-        if not t or not t.get("path"):
-            return None                 # only the tiles on screen: nothing to probe or to fill
+        path = t.get("path") if t else self._extra_icons.get(tile_id)
+        if not path:
+            return None                 # only what is on screen: nothing to probe or to fill
         if tile_id not in cache:
-            cache[tile_id] = icons.exe_icon_png(t["path"])
+            cache[tile_id] = icons.exe_icon_png(path)
         return cache[tile_id]
 
     def do_stop(self, b):
@@ -374,7 +539,7 @@ class App:
         return {"result": r}
 
     def do_prefs(self, b):
-        allowed = {k: b[k] for k in ("theme", "remember_recent", "tor", "first_run_done") if k in b}
+        allowed = {k: b[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done") if k in b}
         if allowed.get("tor") and not checks.tor_available():
             return {"error": "Tor isn't installed on this PC."}
         try:
@@ -564,11 +729,52 @@ class App:
 
     def do_show(self, _b):
         """A second start of the app (Start menu) shows another window of this one."""
-        if self.base:
-            win = desktop.open_window(self.window_url(), os.path.join(self.sd, "gui-window"))
-            if self.window is None and win is not None:
-                self.window = win
-                threading.Thread(target=self._watch_window, daemon=True).start()
+        self.open_or_focus()
+
+    def open_or_focus(self):
+        profile = os.path.join(self.sd, "gui-window")
+        if not self.base or desktop.focus_window(profile):
+            return
+        self.bye_at = None
+        win = desktop.open_window(self.window_url(), profile,
+                                  size=(1000, 760) if self.prefs["developer"] else (480, 760))
+        if win is not None and (self.window is None or self.window.poll() is not None):
+            self.window = win
+            threading.Thread(target=self._watch_window, args=(win,), daemon=True).start()
+
+    def start_tray(self):
+        from .tray import Tray
+        t = Tray(self.open_or_focus, self.tray_menu)
+        if t.start():
+            self.tray = t
+            threading.Thread(target=self._follow_tray, daemon=True).start()
+        return self.tray is not None
+
+    def tray_menu(self):
+        on = any(s.spec.get("hold") for s in self.manager.running())
+        return [("Open Bypass", self.open_or_focus),
+                ("Turn off" if on else "Turn on", lambda: self.do_power({"on": not on})),
+                None, ("Quit", lambda: self.shutdown(True))]
+
+    def _follow_tray(self):
+        """Keep the icon true, and end a Bypass that is off and has no window (nothing should
+        stay running for no reason)."""
+        idle, failed = 0, None
+        while not self.quit_event.wait(1):
+            running = self.manager.running()
+            self.tray.update(bool(running), "Bypass is on" if running else "Bypass is off")
+            gone = self.window is None or self.window.poll() is not None and self.window_closed()
+            if gone and not running:
+                last = next((s for s in reversed(list(self.manager.sessions.values()))), None)
+                d = last.to_dict(False) if last and last is not failed else None
+                if d and d["state"]["level"] == "failed":
+                    failed = last
+                    self.tray.balloon("Bypass couldn't turn on", d["state"]["detail"])
+                idle += 1
+                if idle > 60:
+                    self.shutdown(True)
+            else:
+                idle = 0
 
     # ------------------------------------------------------------------ life cycle
 
@@ -576,6 +782,9 @@ class App:
         if stop_sessions and self.manager.running():
             self.note("info", "Closing Bypass: stopping the running apps first.")
             self.manager.stop_all()
+        tray, self.tray = self.tray, None
+        if tray is not None:
+            tray.stop()
         win, self.window = self.window, None
         if win is not None and win.poll() is None:
             win.terminate()             # the app's own window (its own browser profile)
@@ -597,13 +806,24 @@ class App:
             return True
         return now - self.last_poll > 90
 
-    def _watch_window(self):
-        win = self.window
+    told_in_tray = False
+
+    def _watch_window(self, win=None):
+        win = win or self.window
         while win is not None and win.poll() is None:
             time.sleep(1)
         while not self.quit_event.is_set() and not self.window_closed():
             time.sleep(1)
-        # The window was closed. The page warned first if apps were still running.
+        if self.quit_event.is_set() or self.window is not win:
+            return                      # quitting, or another window took over
+        self.window = None
+        if self.tray is not None and self.manager.running():
+            # Closing the window leaves Bypass on; the icon by the clock says so.
+            if not self.told_in_tray:
+                self.told_in_tray = True
+                self.tray.balloon("Bypass is still on", "Open it from this icon. Right-click to turn it off or quit.")
+            return
+        # Nothing is running, or there is no icon (the page warned first).
         self.shutdown(stop_sessions=True)
 
 

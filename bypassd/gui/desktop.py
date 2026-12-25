@@ -33,6 +33,101 @@ def app_window_browser():
     return None
 
 
+def focus_window(profile_dir):
+    """Bring the app's window to the front if it is open. False if there is none (or on Linux)."""
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+    from ..winlaunch import command_line
+    mark = os.path.basename(profile_dir).lower()
+    u = ctypes.WinDLL("user32")
+    for hwnd, pid, title, cls in _windows():
+        if cls.startswith("Chrome_WidgetWin") and title and mark in command_line(pid).lower():
+            if u.IsIconic(ctypes.c_void_p(hwnd)):
+                u.ShowWindow(ctypes.c_void_p(hwnd), 9)          # SW_RESTORE
+            u.SetForegroundWindow(ctypes.c_void_p(hwnd))
+            return True
+    return False
+
+
+def _windows():
+    """[(handle, pid, title, class)] of the visible top-level windows."""
+    import ctypes
+    from ctypes import wintypes as w
+    u = ctypes.WinDLL("user32")
+    out = []
+    PROC = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    u.EnumWindows.argtypes = [PROC, w.LPARAM]
+    for fn in (u.GetWindowTextW, u.GetClassNameW):
+        fn.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+    u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+    u.IsWindowVisible.argtypes = [w.HWND]
+
+    def each(hwnd, _lp):
+        if u.IsWindowVisible(hwnd):
+            title, cls = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(128)
+            pid = w.DWORD()
+            u.GetWindowTextW(hwnd, title, 256)
+            u.GetClassNameW(hwnd, cls, 128)
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            out.append((hwnd, pid.value, title.value, cls.value))
+        return True
+
+    u.EnumWindows(PROC(each), 0)
+    return out
+
+
+# Parts of Windows and Bypass itself: not programs anyone would exclude.
+_NOT_APPS = {"explorer.exe", "applicationframehost.exe", "textinputhost.exe", "systemsettings.exe",
+             "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe", "lockapp.exe",
+             "python.exe", "pythonw.exe"}
+
+
+def open_programs():
+    """[{exe, path}] of the programs with a window open now, for the "exclude an app" list."""
+    if not IS_WINDOWS:
+        return []
+    from ..winlaunch import GUI_WINDOW_MARK, command_line
+    from ..wintcp import process_image
+    out, seen = [], set()
+    for _h, pid, title, _c in _windows():
+        path = process_image(pid) if title and pid else None
+        exe = path.rsplit("\\", 1)[-1].lower() if path else ""
+        if not exe or exe in seen or exe in _NOT_APPS or GUI_WINDOW_MARK in command_line(pid).lower():
+            continue
+        seen.add(exe)
+        out.append({"exe": exe, "path": path})
+    return out
+
+
+def network_domain():
+    """The domain the current network announces for itself (DHCP), such as example.edu, or None."""
+    names = []
+    if IS_WINDOWS:
+        import winreg
+        root = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as k:
+                names.append(winreg.QueryValueEx(k, "DhcpDomain")[0])
+        except OSError:
+            pass
+    else:
+        try:
+            with open("/etc/resolv.conf") as fh:
+                names += [w for ln in fh if ln.startswith(("search", "domain")) for w in ln.split()[1:]]
+        except OSError:
+            pass
+    from ..exclusions import normalise_site
+    for n in names:
+        try:
+            site = normalise_site(n)
+        except ValueError:
+            continue
+        if not site.endswith((".local", ".lan", ".home", ".internal", ".arpa", ".localdomain")):
+            return site
+    return None
+
+
 def open_window(url, profile_dir, size=(940, 720)):
     """Show the app. Returns the window's process (its exit = the window was closed), or None
     if the page was opened in the default browser instead."""
@@ -131,11 +226,12 @@ SIGNIN_NAME = "Bypass"
 
 
 def gui_command():
+    """At sign-in: no window, Bypass on, the icon by the clock."""
     exe = sys.executable
     w = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.exists(w):
         exe = w
-    return f'"{exe}" -m bypassd.gui'
+    return f'"{exe}" -m bypassd.gui --background'
 
 
 def signin_get(reg=None):

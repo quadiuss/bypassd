@@ -48,9 +48,8 @@ A few rules the release workflow follows by itself:
 - **Actions** tab on GitHub: every run of both workflows, with logs. A red cross means a
   step failed; click it to see which one.
 - **Releases** (right-hand side of the repository's main page, or `/releases`): the
-  published versions. The repository is private, so only people you invite as
-  collaborators can see it and download the files; share the installer with others
-  directly (WhatsApp, Drive, USB).
+  published versions. While the repository is private, only people you invite as
+  collaborators can see it and download the files.
 
 ## By hand, if needed
 

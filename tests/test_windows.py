@@ -82,7 +82,7 @@ def test_live_holder_is_not_overridden(tmp_path):
         import json
         with open(sp.backup) as fh:
             data = json.load(fh)
-        data["pid"] = holder.pid
+        data["pid"], data["created"] = holder.pid, winlaunch.process_created(holder.pid)
         with open(sp.backup, "w") as fh:
             json.dump(data, fh)
         other = SystemProxy(str(tmp_path), reg)
@@ -323,7 +323,7 @@ def test_proxy_override_keeps_local_and_ncsi_direct(tmp_path):
     SystemProxy(str(tmp_path), reg).enable(4321)
     ov = reg.values["ProxyOverride"][0].split(";")
     for item in ("<local>", "10.*", "192.168.*", "169.254.*", "172.16.*", "172.31.*",
-                 "login.iisc.ac.in", "www.msftconnecttest.com"):
+                 "www.msftconnecttest.com"):
         assert item in ov
     assert "172.32.*" not in ov
 
@@ -545,7 +545,7 @@ def test_frontproxy_plain_http_close_delimited_and_sinkhole(tmp_path):
 def test_redaction():
     from bypassd.report import redact
     text = ("C:\\Users\\Asha\\AppData\\Local\\Roblox user=asha steamid 76561198012345678 [U:1:52079950] "
-            "Authorization: Bearer abc.def token=SECRET123&x=1 mail asha@iisc.ac.in "
+            "Authorization: Bearer abc.def token=SECRET123&x=1 mail asha@example.edu "
             "cookie: .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS "
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig "
             '"userId":12345 store.steampowered.com:443 -> split (raced head8, 0.33s) '
@@ -554,7 +554,7 @@ def test_redaction():
             'server 162.254.195.69:27018')
     out = redact(text, names=["C:\\Users\\Asha", "Asha", "10.217.45.67"])
     for secret in ("Asha", "asha", "76561198012345678", "52079950", "SECRET123", "abc.def",
-                   "iisc.ac.in", "DO-NOT-SHARE", "eyJhbGci", "12345", "98765", "Kumaran", "55555",
+                   "example.edu", "DO-NOT-SHARE", "eyJhbGci", "12345", "98765", "Kumaran", "55555",
                    "10.217.45.67"):
         assert secret not in out, secret
     assert "store.steampowered.com:443 -> split (raced head8, 0.33s)" in out
@@ -827,3 +827,54 @@ def test_store_apps_bookkeeping_when_windows_cannot_be_read(tmp_path):
     assert winstore.recorded(sd) == {b}
     assert winstore.undo(sd, runner=lambda p: 0, check=lambda: set()) == "off"
     assert winstore.recorded(sd) == set()
+
+
+# ---------------------------------------------------------------- exclusions and the exception list
+
+def test_override_keeps_the_users_exceptions_and_follows_the_list(tmp_path):
+    mine = {**USER_SETTING, "ProxyOverride": ["intranet.corp;*.lab;<local>", REG_SZ]}
+    reg = FakeReg(mine)
+    sp = SystemProxy(str(tmp_path), reg)
+    sp.enable(4321, extra=["example.edu", "*.example.edu"])
+    ov = reg.values["ProxyOverride"][0].split(";")
+    assert {"intranet.corp", "*.lab", "example.edu", "*.example.edu", "10.*"} <= set(ov)
+    assert ov.count("<local>") == 1
+    assert sp.update_override(["other.example"])
+    ov = reg.values["ProxyOverride"][0].split(";")
+    assert "other.example" in ov and "example.edu" not in ov and "intranet.corp" in ov
+    reg.values["ProxyServer"] = ["vpn:1", REG_SZ]            # a VPN client took over: hands off
+    assert not sp.update_override(["x.example"])
+    reg.values["ProxyServer"] = ["127.0.0.1:4321", REG_SZ]
+    sp.disable()
+    assert reg.values == mine
+
+
+def test_a_reused_process_id_does_not_hold_the_setting(tmp_path):
+    import json
+    reg = FakeReg(USER_SETTING)
+    sp = SystemProxy(str(tmp_path), reg)
+    sp.enable(4321)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        data = json.load(open(sp.backup))
+        data["pid"], data["created"] = other.pid, 12345      # the run is gone; its number is not
+        json.dump(data, open(sp.backup, "w"))
+        assert SystemProxy(str(tmp_path), reg).holder() is None
+        assert SystemProxy(str(tmp_path), reg).recover() is True
+        assert reg.values == USER_SETTING
+    finally:
+        other.kill()
+
+
+def test_excluded_program_is_found_behind_its_embedded_browser():
+    from bypassd import wintcp
+    from bypassd.exclusions import Exclusions
+    ex = Exclusions({"apps": [{"exe": "Teams.exe", "name": "Teams"}]})
+    rows = [(5, "127.0.0.1", 50000, "127.0.0.1", 8080, 30), (5, "127.0.0.1", 8080, "127.0.0.1", 50000, 1),
+            (5, "127.0.0.1", 50001, "127.0.0.1", 8080, 40), (5, "127.0.0.1", 50002, "127.0.0.1", 8080, 50)]
+    names = {10: "teams.exe", 20: "msedgewebview2.exe", 30: "msedgewebview2.exe", 40: "chrome.exe", 50: "msedgewebview2.exe"}
+    parents = {30: 20, 20: 10, 40: 10, 50: 99}
+    find = lambda port: wintcp.excluded_client(port, 8080, ex, rows, lambda p: names.get(p, "x.exe"), parents)  # noqa: E731
+    assert find(50000) == "Teams"
+    assert find(50001) is None                 # a browser it opened is its own program
+    assert find(50002) is None and find(1) is None

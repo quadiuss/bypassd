@@ -84,12 +84,21 @@ def default_config(path):
 
 
 def ensure_config(p):
-    """Create the config at `p` with the defaults if it does not exist yet."""
+    """Create the config at `p` with the defaults if it does not exist yet; add the exclusion
+    list to one from an older version."""
     if not os.path.exists(p):
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         base = load_defaults()
         base.setdefault("apps", winlaunch.default_apps() if IS_WINDOWS else copy.deepcopy(DEFAULT_APPS))
         save_config(p, base)
+        return p
+    try:
+        cfg = raw_config(p)
+        if isinstance(cfg, dict) and "exclude" not in cfg:
+            cfg["exclude"] = load_defaults().get("exclude") or {"sites": [], "apps": []}
+            save_config(p, cfg)
+    except (OSError, ValueError):
+        pass                            # reported where it is read
     return p
 
 
@@ -691,7 +700,7 @@ def hop_report(run_dir):
                        " bypass's private network is at fault.")
         elif debug:
             out.append("  pasta logged no problem with this server: its packets most likely stopped"
-                       " before reaching this PC (campus network or Roblox).")
+                       " before reaching this PC (the network or Roblox).")
         else:
             out.append("  To see whether bypass's private network caused it, run once with:"
                        "  bypass --debug-net sober")
@@ -849,7 +858,8 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
               "everything else, including game traffic, uses the normal network.", file=sys.stderr)
         started, info = time.time(), {}
         rc = winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
-                           verbose=verbose, label=label, sd=state_dir(), host_net=True, info=info)
+                           verbose=verbose, label=label, sd=state_dir(), host_net=True, info=info,
+                           cfg_path=cfg_path)
         if info.get("run_dir"):
             keep_app_logs(cmd, info["run_dir"], started)
             for ln in hop_report(info["run_dir"]):
@@ -858,7 +868,8 @@ def friendly_run(cmd, cfg_path, *, app=None, tor=None, verbose=False, label=None
     if IS_WINDOWS:
         use_tor = bool(tor) if tor is not None else bool(app and app.get("tor"))
         rc = winlaunch.run(cmd, effective_config(load_config(cfg_path), app), tor=use_tor,
-                           verbose=verbose, label=label, force_system=system, restart=restart)
+                           verbose=verbose, label=label, force_system=system, restart=restart,
+                           cfg_path=cfg_path)
         if rc not in (0, 130):
             print("bypass: to share what happened: bypass report", file=sys.stderr)
         return rc
@@ -947,7 +958,9 @@ Everyday:
                                      (e.g. bypass firefox --tor)
 
 Blocked sites:
+  bypass diagnose <site>             find out how this network treats a site, step by step
   bypass check <host>...             show whether a site is blocked and what will be used
+  bypass exclude [<site>] [--remove] sites (on Windows also programs) that skip bypass
   bypass hosts                       list the sites the bypass handles
   bypass block <domain> [--tunnel|--split]  add a site (and its subdomains);
                                      --split always splits, --tunnel always uses Tor
@@ -999,7 +1012,9 @@ Everyday:
   add --tor to any of these          also use a private Tor exit for sites nothing else reaches
 
 Blocked sites:
+  bypass diagnose <site>             find out how this network treats a site, step by step
   bypass check <host>...             show whether a site is blocked and what will be used
+  bypass exclude [<site>] [--remove] sites (on Windows also programs) that skip bypass
   bypass hosts | block <domain> | unblock <domain>
   bypass block <domain> --relay      for a site the network intercepts (e.g. Ubisoft:
                                      dmx.upc.ubisoft.com): bypass relays it through a
@@ -1414,7 +1429,55 @@ def cmd_run(args):
 
 # ---------------------------------------------------------------------------- dispatch
 
-SUBCOMMANDS = {"help", "init", "check", "probe", "hosts", "block", "unblock", "apps", "add-app",
+def cmd_diagnose(args):
+    from . import diagnose
+    if not args.json:
+        print(f"Testing {args.site} on this network...\n")
+    try:
+        r = diagnose.diagnose(args.site)
+    except ValueError as e:
+        sys.exit(f"bypass: {e}")
+    if args.json:
+        print(json.dumps(r, indent=2))
+    else:
+        diagnose.print_result(r)
+    return 0
+
+
+def cmd_exclude(args):
+    """bypass exclude [site or program.exe] [--remove]"""
+    from .exclusions import normalise_site
+    path = default_config(args.config)
+    cfg = raw_config(path)
+    ex = cfg.setdefault("exclude", {"sites": [], "apps": []})
+    ex.setdefault("sites", []), ex.setdefault("apps", [])
+    if not args.item:
+        for s in ex["sites"]:
+            print(f"  site     {s}")
+        for a in ex["apps"]:
+            print(f"  program  {a.get('exe')}")
+        if not ex["sites"] and not ex["apps"]:
+            print("Nothing is excluded. Add a site or a program: bypass exclude library.example.edu")
+        return 0
+    item = args.item.strip().lower()
+    if item.endswith(".exe"):
+        exe = item.replace("/", "\\").rsplit("\\", 1)[-1]
+        ex["apps"] = [a for a in ex["apps"] if (a.get("exe") or "").lower() != exe]
+        if not args.remove:
+            ex["apps"].append({"exe": exe, "name": exe[:-4]})
+        item = exe
+    else:
+        try:
+            item = normalise_site(item)
+        except ValueError as e:
+            sys.exit(f"bypass: {e}")
+        ex["sites"] = [s for s in ex["sites"] if s != item] + ([] if args.remove else [item])
+    save_config(path, cfg)
+    print(f"{item} " + ("is no longer excluded." if args.remove else "skips bypass from now on."))
+    return 0
+
+
+SUBCOMMANDS = {"diagnose", "exclude", "help", "init", "check", "probe", "hosts", "block", "unblock", "apps", "add-app",
                "remove-app", "desktop", "trust-browser", "untrust-browser", "nss-trust", "doctor",
                "selftest", "run", "report", "autostart", "relay"}
 
@@ -1440,6 +1503,11 @@ def build_parser():
         p.add_argument("--raw", action="store_true", default=(name == "probe"))
         p.add_argument("--tor", action="store_true")
         p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("diagnose")
+    p.add_argument("site"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_diagnose)
+    p = sub.add_parser("exclude")
+    p.add_argument("item", nargs="?"); p.add_argument("--remove", action="store_true")
+    p.set_defaults(fn=cmd_exclude)
     p = sub.add_parser("hosts"); p.set_defaults(fn=cmd_hosts)
     p = sub.add_parser("block")
     p.add_argument("domain")
@@ -1513,8 +1581,9 @@ def main(argv=None):
         return app_main(argv[1:])
     if IS_WINDOWS:
         if head == "on":
-            return winlaunch.run([], effective_config(load_config(default_config(config))), tor=bool(tor),
-                                 verbose=verbose, hold=True)
+            cfg_path = default_config(config)
+            return winlaunch.run([], effective_config(load_config(cfg_path)), tor=bool(tor),
+                                 verbose=verbose, hold=True, cfg_path=cfg_path)
         if head == "off":
             return winlaunch.turn_off()
         if head == "doctor":

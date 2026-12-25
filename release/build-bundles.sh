@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the two files students share with each other (no PyPI, no web hosting needed):
+# Builds the two self-contained files:
 #
 #   dist/bypass-linux.pyz     one file. Install: python3 bypass-linux.pyz install
 #   dist/bypass-windows.zip   unzip, double-click Install.cmd. Python is included.
@@ -23,6 +23,16 @@ copy_package() {   # $1 = destination folder that will contain bypassd/
   cp "$REPO"/bypassd/*.py "$REPO/bypassd/defaults.json" "$1/bypassd/"
   cp "$REPO"/bypassd/gui/*.py "$1/bypassd/gui/"
   cp "$REPO"/bypassd/gui/static/* "$1/bypassd/gui/static/"
+  # Sites excluded from the start in the builds for one particular network (a build setting,
+  # not part of the source): BYPASS_EXCLUDE_SITES="example.edu another.example"
+  if [ -n "${BYPASS_EXCLUDE_SITES:-}" ]; then
+    python3 -I - "$1/bypassd/defaults.json" $BYPASS_EXCLUDE_SITES <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["exclude"]["sites"] = sys.argv[2:]
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
+  fi
 }
 
 # ---------------------------------------------------------------- Linux: one .pyz file

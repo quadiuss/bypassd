@@ -4,7 +4,7 @@ Contents: the last runs' logs (proxy, hop report, direct connections, pasta), th
 output, learned verdicts, the blocked-site rules, the proxy settings (Windows), the system
 facts that decide whether packet capture can work, and the apps' own logs. User names, home
 paths, SteamIDs, e-mail addresses and anything that looks like a token or cookie are removed.
-bypass never uploads the report; the student decides whom to send it to.
+bypass never uploads the report; the user decides whom to send it to.
 """
 import contextlib
 import glob
@@ -43,7 +43,7 @@ REDACTIONS = [
 
 
 def personal_names():
-    """Strings that identify the student: home folder and user names."""
+    """Strings that identify the user: home folder and user names."""
     out = set()
     home = os.path.expanduser("~")
     if len(home) > 3:
@@ -61,7 +61,7 @@ def personal_names():
 
 
 def own_addresses():
-    """This PC's own IP addresses (with a time stamp they identify a student on campus)."""
+    """This PC's own IP addresses (with a time stamp they identify a person on a managed network)."""
     out = set()
     for fam, probe in ((socket.AF_INET, "1.1.1.1"), (socket.AF_INET6, "2606:4700:4700::1111")):
         try:

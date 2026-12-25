@@ -2,7 +2,7 @@
 sites you choose.
 
 Some sites cannot be reached by splitting: the network intercepts them and presents its own
-certificate (IISc does this for Ubisoft's dmx.upc.ubisoft.com). The relay ends the app's TLS
+certificate (seen with Ubisoft's dmx.upc.ubisoft.com). The relay ends the app's TLS
 here, with a certificate from this CA, and connects to the real server without naming it,
 checking the real server's certificate itself (public roots and the real name).
 

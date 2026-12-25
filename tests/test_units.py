@@ -434,7 +434,7 @@ def test_cert_matches_names_and_wildcards():
     assert cert_matches(cert, "static3.ubi.com")
     assert not cert_matches(cert, "a.b.ubi.com")          # a wildcard covers one label only
     assert not cert_matches(cert, "ubi.com")
-    assert not cert_matches(cert, "login.iisc.ac.in")
+    assert not cert_matches(cert, "login.example.edu")
     assert not cert_matches({}, "dmx.upc.ubisoft.com")
 
 

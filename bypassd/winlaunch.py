@@ -24,9 +24,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import proxy as proxymod
+from .exclusions import Exclusions
 from .policy import DEFAULTS, load_config
 from .wintcp import ConnSnapshot
 
@@ -330,10 +332,14 @@ def command_line(pid):
 
 
 def process_created(pid):
-    """When a process was created (a FILETIME number), or None. With the PID it identifies a
-    process for sure: Windows reuses PIDs, never the pair."""
+    """When a process was created (a number), or None. With the PID it identifies a process
+    for sure: process ids are reused, never the pair."""
     if not IS_WINDOWS:
-        return None
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                return int(fh.read().rsplit(")", 1)[1].split()[19])      # start time in ticks
+        except (OSError, ValueError, IndexError):
+            return None
     from ctypes import wintypes
     k32 = ctypes.windll.kernel32
     k32.OpenProcess.restype = wintypes.HANDLE
@@ -621,13 +627,21 @@ class WinReg:
 
 
 REG_DWORD, REG_SZ = 4, 1
-# Addresses that never go through bypass: this PC, private networks, link-local, the campus
-# login page (so the captive portal keeps working) and Windows' "is there internet?" check
-# (through a proxy it would report "No internet" while everything works).
+# Addresses that never go through bypass: this PC, private networks, link-local and Windows' "is
+# there internet?" check (through a proxy it would report "No internet" while everything works).
+# The user's excluded sites, and the exceptions the user already had, are added to these.
 PROXY_OVERRIDE = ";".join(["<local>", "localhost", "127.*", "10.*", "192.168.*", "169.254.*",
                            *(f"172.{n}.*" for n in range(16, 32)), "[::1]",
-                           "login.iisc.ac.in", "www.msftconnecttest.com",
+                           "www.msftconnecttest.com",
                            "ipv6.msftconnecttest.com", "www.msftncsi.com"])
+
+
+def same_process(pid, created):
+    """Is this the process that was meant, not a later one that got its number? (`created`
+    None: written by an older version, only the number is known.)"""
+    if not pid or not pid_alive(pid):
+        return False
+    return created is None or process_created(pid) in (None, created)
 
 
 class SystemProxy:
@@ -644,10 +658,11 @@ class SystemProxy:
         """PID of a live bypass run that holds the setting, or None."""
         try:
             with open(self.backup) as fh:
-                pid = json.load(fh).get("pid")
-        except (OSError, ValueError):
+                data = json.load(fh)
+                pid = data.get("pid")
+        except (OSError, ValueError, AttributeError):
             return None
-        return pid if pid and pid != os.getpid() and pid_alive(pid) else None
+        return pid if pid != os.getpid() and same_process(pid, data.get("created")) else None
 
     RUNONCE_NAME = "bypassd-restore-proxy"
 
@@ -710,14 +725,31 @@ class SystemProxy:
                        "and put back afterwards")
         return out
 
-    def enable(self, port, restore_command=None):
+    @staticmethod
+    def override(saved, extra=()):
+        """The exception list while bypass is on: ours, the user's excluded sites, and what
+        the user already had (an intranet they had exempted must keep working)."""
+        mine = PROXY_OVERRIDE.split(";")
+        theirs = [x.strip() for x in ((saved.get("ProxyOverride") or [""])[0] or "").split(";")]
+        return ";".join(dict.fromkeys([*mine, *extra, *(x for x in theirs if x)]))
+
+    def update_override(self, extra):
+        """The excluded sites changed while bypass is on."""
+        data = self._load()
+        if data and data.get("pid") == os.getpid() and self._still_ours(data):
+            self.reg.write({"ProxyOverride": [self.override(data["values"], extra), REG_SZ]})
+            return True
+        return False
+
+    def enable(self, port, restore_command=None, extra=()):
         self.recover()
         if self.holder():
             raise RuntimeError("another bypass run is using the Windows proxy setting; close it first")
         saved = self.reg.read()
         tmp = self.backup + ".tmp"
         with open(tmp, "w") as fh:
-            json.dump({"pid": os.getpid(), "port": port, "values": saved}, fh)
+            json.dump({"pid": os.getpid(), "created": process_created(os.getpid()), "port": port,
+                       "values": saved}, fh)
         os.replace(tmp, self.backup)
         if restore_command and hasattr(self.reg, "set_runonce"):
             # Reboot, sign-out or power loss while on: Windows runs this once at the next sign-in.
@@ -725,7 +757,7 @@ class SystemProxy:
         self.reg.write({
             "ProxyEnable": [1, REG_DWORD],
             "ProxyServer": [f"127.0.0.1:{port}", REG_SZ],
-            "ProxyOverride": [PROXY_OVERRIDE, REG_SZ],
+            "ProxyOverride": [self.override(saved, extra), REG_SZ],
             "AutoConfigURL": None,      # a PAC script would override the manual setting
             "AutoDetect": [0, REG_DWORD],
         })
@@ -872,8 +904,21 @@ def _log_to(path, verbose):
     return fh
 
 
+def _follow_exclusions(exclusions, sysproxy, over):
+    """Keep the Windows exception list in step with the excluded sites while bypass is on."""
+    sites = exclusions.sites
+    while not over.wait(1):
+        exclusions.refresh()
+        if exclusions.sites != sites and not over.is_set():
+            sites = exclusions.sites
+            try:
+                sysproxy.update_override(exclusions.override_entries())
+            except OSError:
+                pass
+
+
 def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, hold=False,
-        reg=None, sd=None, host_net=False, info=None, restart=False):
+        reg=None, sd=None, host_net=False, info=None, restart=False, cfg_path=None):
     """Run cmd with its traffic going through the bypass. `hold` (bypass on): no program,
     keep the Windows proxy setting on until Ctrl-C. Returns the exit code."""
     from .frontproxy import FrontProxy
@@ -885,7 +930,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     open(os.path.join(run_dir, ".active"), "w").close()
     if info is not None:
         info["run_dir"] = run_dir
-    link.update(pid=os.getpid(), run_dir=run_dir, phase="starting")
+    link.update(pid=os.getpid(), created=process_created(os.getpid()), run_dir=run_dir, phase="starting")
     log_path = os.path.join(run_dir, "proxy.log")
     logfh = _log_to(log_path, verbose)
     _write_last(sd, log_path)
@@ -977,7 +1022,14 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         mode = "system"
 
     px = FrontProxy(eff, sd)
-    port = px.start()
+    px.exclusions = Exclusions(eff.get("exclude"), cfg_path)
+    try:
+        port = px.start()
+    except OSError as e:
+        link.update(phase="done", rc=1)
+        if tor_proc is not None:
+            tor_proc.kill()
+        sys.exit(f"bypass: the local connection service could not start: {e.strerror or e}")
     link.update(port=port, mode=mode)
     env = dict(os.environ)
     url = f"http://127.0.0.1:{port}"
@@ -996,6 +1048,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
     name = label or ("the Windows proxy setting" if hold else ntpath.basename(cmd[0]))
     rc = 0
     close_handle = snap = child = desc = None
+    over = threading.Event()
     try:
         if mode == "system":
             for note in sysproxy.notes():
@@ -1003,7 +1056,10 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
             fam = store_roblox_family()
             if fam and (hold or "roblox" in name.lower()):
                 print("bypass: note: " + store_roblox_note(fam), file=sys.stderr)
-            sysproxy.enable(port, restore_command() if IS_WINDOWS else None)
+            sysproxy.enable(port, restore_command() if IS_WINDOWS else None,
+                            extra=px.exclusions.override_entries())
+            threading.Thread(target=_follow_exclusions, args=(px.exclusions, sysproxy, over),
+                             daemon=True).start()
             close_handle = on_console_close(sysproxy.disable)
         if IS_WINDOWS:
             # Which programs connect around the proxy (for `bypass report`).
@@ -1068,6 +1124,7 @@ def run(cmd, cfg, *, tor=False, verbose=False, label=None, force_system=False, h
         print(f"bypass: {what}: {e.strerror or e}", file=sys.stderr)
         rc = 1
     finally:
+        over.set()
         if snap is not None:
             snap.stop()
         if IS_WINDOWS and not hold and ntpath.basename(cmd[0]).lower() == "steam.exe":

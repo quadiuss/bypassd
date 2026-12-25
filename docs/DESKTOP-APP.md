@@ -1,8 +1,7 @@
-# The Bypass desktop app (0.7)
+# The Bypass desktop app
 
-The Windows app is the main way to use bypass: install, open **Bypass** from the Start menu,
-choose an app, press **Start**, see whether it is really connected, press **Stop**. The
-`bypass` command stays for advanced users and for Linux.
+One switch and a list of exclusions. Developer mode adds single apps, live logs and network
+diagnosis. The `bypass` command stays for terminals and for Linux.
 
 ## Architecture
 
@@ -28,7 +27,8 @@ choose an app, press **Start**, see whether it is really connected, press **Stop
 | `bypassd/gui/sessions.py` | Starts sessions as separate processes; reads each session's proxy log to say how it is *really* connecting; turns CLI messages into plain words |
 | `bypassd/gui/catalog.py` | The app tiles (Steam, Roblox, browsers) and, per app, whether only it or the Windows proxy setting is affected |
 | `bypassd/gui/checks.py` | Diagnostics as structured items; the connection test through a temporary proxy |
-| `bypassd/gui/desktop.py` | The app window, the Open dialog, Show in folder, the "open at sign-in" entry |
+| `bypassd/gui/desktop.py` | The app window, the Open dialog, open programs, the sign-in entry |
+| `bypassd/gui/tray.py` | The icon by the clock |
 | `bypassd/gui/prefs.py` | `%APPDATA%\bypassd\gui.json` (theme, recent apps, Tor fallback, consent per app) |
 | `bypassd/sessionlink.py` | The two files between a session and the app (status, stop) |
 | `release/windows/bypass.iss` | The Inno Setup installer |
@@ -89,9 +89,15 @@ choose an app, press **Start**, see whether it is really connected, press **Stop
   cuts them off. Settings offers Windows' own `CheckNetIsolation LoopbackExempt` for this
   user's Store apps in one elevated step (one prompt); the SIDs added are recorded and only
   those are removed by Undo or uninstall.
-- **No fake settings.** "Automatic connection method" is shown as always on because the
-  engine always chooses per site; there is no per-app method switch to show. "Start minimized
-  to the tray" is not offered: there is no tray icon.
+- **Exclusions** are kept in `config.json` and followed by a running session within a second.
+  Sites go into the Windows proxy setting's own exception list (after the user's own entries,
+  which are kept), so programs don't even contact Bypass for them. Apps are recognised by the
+  process that owns the loopback connection, including the embedded browser of an app.
+- **When in doubt, step aside.** Local addresses are never raced. A site no method can verify
+  (old TLS, a private certificate authority) gets the app's own plain connection, unchanged.
+- **The window can close.** `tray.py` (plain Win32 through ctypes) keeps an icon while Bypass
+  is on; closing the window while it is off ends the app.
+- **No fake settings.** There is no choice of method: the engine always chooses per site.
 
 ## Installer
 
@@ -135,13 +141,14 @@ The version comes from `pyproject.toml` (also set it in `bypassd/__init__.py`).
   connection test, an app-only session (proxy setting untouched, Stop closes the program),
   "All apps" (consent required, setting set, a request through it, second session refused,
   restored exactly), a killed session and Restore, a broken program, the report (no user name,
-  no private key), quit; opens the real window from the Start menu and screenshots it (first
-  run, light, dark); a second start reuses the app; upgrade keeps settings; silent uninstall
+  no private key), quit; opens the real window from the Start menu and screenshots it
+  (off, on, dark, developer mode); closing it keeps Bypass on; a second start reuses the app; upgrade keeps settings; silent uninstall
   leaves nothing but the settings; reinstall without the bypass command; uninstall again.
 
 ## Not verified yet
 
-Tested in CI on Windows (Server 2025): install, Start menu and Settings > Apps entries, the app
+Tested in CI on Windows (Server 2025): the switch, exclusions by site and by app, the tray icon
+keeping Bypass on after the window closes, the sign-in start, diagnosis, install, Start menu and Settings > Apps entries, the app
 window, Chrome/Edge/Firefox tiles with their icons, Edge restarted through Bypass while the user's
 Edge and the Bypass window were open, an app-only session, All apps (consent, setting set and
 restored exactly), a killed session and Restore, a broken program, Microsoft Store apps allowed
@@ -149,11 +156,10 @@ and undone (43 apps), the report, upgrade, uninstall, reinstall.
 
 Still needs a real PC (or a person clicking):
 
-- Steam, Roblox, Bloxstrap and Ubisoft Connect started from the app on a real PC, and on the
-  campus network.
+- Steam, Roblox, Bloxstrap and Ubisoft Connect started from the app on a real PC behind a
+  filtering network.
 - Launchers that hand over (Discord's Update.exe, Epic, Riot, Battle.net): the process following
   is unit-tested, not run against those programs.
 - Microsoft Store apps actually working while All apps is on (the exemption itself is tested).
-- The Browse... dialog, the Ubisoft fix switch (Windows' certificate prompt), closing the window
-  while apps run, the sign-in switches, Tor fallback.
+- The Browse... dialog, the Ubisoft fix switch (Windows' certificate prompt), Tor fallback.
 - Windows 10 and Windows on ARM; SmartScreen's reaction to the unsigned installer.

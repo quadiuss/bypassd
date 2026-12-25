@@ -253,7 +253,7 @@ def relay_context():
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_REQUIRED
-            # Measured at IISc (2026-11-24): a nameless TLS 1.3 handshake from Python to Ubisoft's
+            # Measured (2026-11-24): a nameless TLS 1.3 handshake from Python to Ubisoft's
             # DMX is cut, the same handshake in TLS 1.2 gets the real certificate.
             ctx.maximum_version = ssl.TLSVersion.TLSv1_2
             _RELAY_CTX = ctx

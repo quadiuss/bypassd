@@ -1,7 +1,7 @@
 """A stand-in for an SNI-filtering network, for tests on machines whose network blocks nothing.
 
 Listens on ADDR:443. A connection whose FIRST packet contains a blocked name is reset (as
-IIScWLAN-style filters do); anything else is forwarded unchanged to the real server, so the
+first-packet filters do); anything else is forwarded unchanged to the real server, so the
 TLS session and certificate are the real ones. Point the site's name at ADDR (hosts file).
 
 usage: python fake_dpi.py ADDR UPSTREAM_IP NAME [NAME...]

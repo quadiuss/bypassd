@@ -23,7 +23,7 @@ AppId={{6E0B5B8C-3F0A-4C55-9C7E-6B9C2B1D7A41}
 AppName=Bypass
 AppVersion={#AppVersion}
 AppVerName=Bypass {#AppVersion}
-AppPublisher=Bypass (student project)
+AppPublisher=Bypass
 AppComments=Run apps through a connection that works.
 DefaultDirName={localappdata}\Programs\bypass
 ; Fixed folder: sign-in entries and the bypass command refer to it.

@@ -31,6 +31,7 @@ NEW_GROUP = 0x00000200 if IS_WINDOWS else 0
 
 _LINE = re.compile(r"^\d\d:\d\d:\d\d \[bypassd\] (.*)$")
 _ROUTE = re.compile(r"^(\S+?):\d+ -> (passthrough|split|decoy|tunnel|plain http)\b(?! now uses)")
+_UNRESOLVED = re.compile(r"^(\S+?):\d+ cannot resolve ")
 _FAIL = re.compile(r"^(\S+?):(?:\d+)?:? ?(?:unreachable|connect failed|relay refused|untrusted-cert)")
 METHOD = {"passthrough": "direct", "plain http": "direct", "split": "alternative",
           "decoy": "relay", "tunnel": "tor"}
@@ -48,7 +49,9 @@ class LogWatch:
         self.counts = collections.Counter()
         self.failed = 0
         self.events = collections.deque(maxlen=400)      # (time, ok, method or None, host)
-        self.lines = collections.deque(maxlen=200)
+        self.lines = collections.deque(maxlen=400)
+        self.unverified = collections.deque(maxlen=60)   # (time, host): no trusted certificate
+        self.unresolved = collections.deque(maxlen=60)   # (time, host): no address found
 
     def feed(self, text):
         now = self.clock()
@@ -66,6 +69,12 @@ class LogWatch:
                 method = METHOD[r.group(2)]
                 self.counts[method] += 1
                 self.events.append((now, True, method, r.group(1)))
+                if "(own CA" in msg or "(unverified" in msg:
+                    self.unverified.append((now, r.group(1)))
+                continue
+            u = _UNRESOLVED.match(msg)
+            if u:
+                self.unresolved.append((now, u.group(1)))
                 continue
             f = _FAIL.match(msg)
             if f:
@@ -97,6 +106,17 @@ class LogWatch:
         if data:
             self.feed(data)
 
+    def unverified_hosts(self, window=300):
+        now = self.clock()
+        return list(dict.fromkeys(h for t, h in reversed(self.unverified) if now - t < window))[:12]
+
+    def offline(self, window=45):
+        """Several different sites have no address and nothing works: no internet, or a Wi-Fi
+        that wants a sign-in first."""
+        now = self.clock()
+        names = {h for t, h in self.unresolved if now - t < window and not h.endswith(".invalid")}
+        return len(names) >= 3 and not any(e[1] and now - e[0] < window for e in self.events)
+
     def failed_hosts(self, window=300):
         """Sites that failed in the last `window` seconds, most recent first."""
         now = self.clock()
@@ -113,6 +133,10 @@ class LogWatch:
         ok = [e for e in recent if e[1]]
         bad = [e for e in recent if e[1] is False]
         total = sum(self.counts.values())
+        if self.offline():
+            return ("offline", "No internet connection",
+                    "No website can be found. Check the Wi-Fi; on some networks you may need to "
+                    "sign in first.")
         if not total and self.failed:
             hosts = sorted({e[3] for e in self.events if e[1] is False})[:3]
             return ("problem", "Connection problems",
@@ -206,9 +230,10 @@ def explain(message, name):
 
 # ---------------------------------------------------------------------------- sessions
 
-def _pid_alive(pid):
-    from ..winlaunch import pid_alive
-    return bool(pid) and pid_alive(pid)
+def _run_alive(status):
+    """Is the run that wrote this status still going? (Not a later process with its number.)"""
+    from ..winlaunch import same_process
+    return same_process(status.get("pid"), status.get("created"))
 
 
 def python_for_children():
@@ -282,7 +307,7 @@ class Session:
             return None
         s = cls(folder, spec)
         st = s.status
-        if st.get("phase") == "done" or not _pid_alive(st.get("pid")):
+        if st.get("phase") == "done" or not _run_alive(st):
             return None
         return s
 
@@ -292,7 +317,7 @@ class Session:
     def alive(self):
         if self.proc is not None:
             return self.proc.poll() is None
-        return _pid_alive(self.status.get("pid"))
+        return _run_alive(self.status)
 
     def exit_code(self):
         st = self.status
@@ -336,7 +361,7 @@ class Session:
             except OSError:
                 pass
 
-    def to_dict(self):
+    def to_dict(self, full=True):
         st = self.status
         if st.get("run_dir") and not self.watch.path:
             self.watch.path = os.path.join(st["run_dir"], "proxy.log")
@@ -355,8 +380,9 @@ class Session:
              "hold": bool(self.spec.get("hold")), "tor": bool(self.spec.get("tor")),
              "started": self.spec.get("started"), "mode": st.get("mode"), "port": st.get("port"),
              "pid": self.pid(), "counts": dict(self.watch.counts), "failed": self.watch.failed,
-             "log": list(self.watch.lines)[-60:], "phase": phase, "ended": self.finished_at,
-             "key": self.spec.get("key"), "failed_hosts": self.watch.failed_hosts()}
+             "log": list(self.watch.lines)[-400:] if full else [], "phase": phase, "ended": self.finished_at,
+             "key": self.spec.get("key"), "failed_hosts": self.watch.failed_hosts(),
+             "unverified_hosts": self.watch.unverified_hosts(), "folder": st.get("run_dir")}
         if d["scope"] == "system" and st.get("run_dir"):
             d["around"] = around_bypass(os.path.join(st["run_dir"], "connections.txt"))
         waited = time.time() - (self.spec.get("started") or time.time())
@@ -452,7 +478,7 @@ class Manager:
         for name in names[:-self.keep] if len(names) > self.keep else []:
             folder = os.path.join(self.root, name)
             st = read_status(os.path.join(folder, "status.json"))
-            if st.get("phase") == "done" or not _pid_alive(st.get("pid")):
+            if st.get("phase") == "done" or not _run_alive(st):
                 shutil.rmtree(folder, ignore_errors=True)
 
     def running(self):
@@ -523,10 +549,10 @@ class Manager:
         if s and not s.alive():
             del self.sessions[sid]
 
-    def list(self):
+    def list(self, full=True):
         out = []
         for s in list(self.sessions.values()):
-            d = s.to_dict()
+            d = s.to_dict(full)
             if d["phase"] == "done" and not s.announced:
                 s.announced = True          # once, in the activity log
                 lvl = "error" if d["state"]["level"] == "failed" else "info"

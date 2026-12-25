@@ -4,6 +4,7 @@ import os
 
 DEFAULTS = {
     "theme": "system",            # system | light | dark
+    "developer": False,           # developer mode: per-app sessions, logs, diagnosis
     "remember_recent": True,
     "tor": False,                 # Tor fallback for new sessions
     "first_run_done": False,
@@ -41,7 +42,7 @@ class Prefs:
                 raise KeyError(k)
             if k == "theme" and v not in ("system", "light", "dark"):
                 raise ValueError("theme")
-            if k in ("remember_recent", "tor", "first_run_done") and not isinstance(v, bool):
+            if k in ("remember_recent", "tor", "first_run_done", "developer") and not isinstance(v, bool):
                 raise ValueError(k)
             self.data[k] = v
         if not self.data["remember_recent"]:

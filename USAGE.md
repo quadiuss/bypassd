@@ -55,10 +55,9 @@ first one that works, usually in a third of a second:
 4. **Tor** (only with `--tor`): the last resort.
 
 Every method that wins is also checked against the public certificate
-authorities, so a network that answers with its own certificate (as the campus
-network does for some sites) is never chosen.
+authorities, so a network that answers with its own certificate is never chosen.
 
-The answer is remembered **per network** (campus Wi-Fi and home Wi-Fi are kept
+The answer is remembered **per network** (two Wi-Fi networks are kept
 apart) for 7 days, and the sites you used before are re-tested in the
 background when `bypass` starts, so programs rarely wait at all.
 
@@ -76,6 +75,15 @@ are checked once, and handled the same way if the network blocks them.
   `bypass untrust-browser firefox`. The certificate only works for the sites
   in `bypass hosts`.
 
+## Find out what the network does
+
+```bash
+bypass diagnose example.com          # name lookup, connection, handshake, certificate, and why
+bypass diagnose example.com --json   # the same, for scripts
+```
+
+How to read the result: [docs/HOW-FILTERING-WORKS.md](docs/HOW-FILTERING-WORKS.md).
+
 ## Adding your own sites and apps
 
 ```bash
@@ -83,6 +91,7 @@ bypass block example.com          # handle example.com and its subdomains
 bypass block example.com --tunnel # always send it through Tor (needs --tor)
 bypass unblock example.com
 bypass hosts                      # what is handled
+bypass exclude portal.example.edu # never touch this site (undo: --remove)
 
 bypass add-app myapp -- some-program --its-args
 bypass add-app myapp --tor -- some-program   # app that always uses Tor
@@ -113,40 +122,33 @@ bypass remove-app myapp
   whether any connection was lost. If one was, run once with
   `bypass --debug-net sober`: the next lost connection is then reported as
   either "pasta dropped packets" (bypass's private network is at fault) or
-  "the server's packets stopped before reaching this PC" (campus network or
+  "the server's packets stopped before reaching this PC" (the network or
   Roblox). Logs stay in `~/.local/state/bypassd/runs/`.
 - Tor exits can see the traffic they carry, like any relay; HTTPS keeps the
   content encrypted end to end.
 
 ## On Windows
 
-**Use the Bypass app** (Start menu > Bypass, after running the installer):
+**Use the Bypass app** (Start menu > Bypass, after running the installer).
 
-1. **Click an app** (Steam, Roblox, Chrome, Edge, Firefox, Brave). It opens through Bypass.
-   For any other program, click **Add an app** once: it gets its own tile.
-2. **Running** at the top shows how it is really connecting, from what its connections did:
-   *Checking connection* until the app makes its first connection, then *Connected*, *Using
-   an alternative connection* (blocked sites go through the split, relay or Tor) or
-   *Connection problems*. The arrow opens the details and the live log.
-3. **Stop** (or just close the app) when you are done: Bypass asks the app to close (Steam as
-   Steam > Exit) and puts back anything it changed.
+1. **Turn on the switch.** Every app and browser that follows the Windows proxy setting now
+   goes through Bypass. Sites that aren't blocked still connect directly.
+2. Apps that were already open keep their old connections: Bypass names them, restart them.
+3. **Closing the window leaves Bypass on**, as an icon by the clock. Right-click it to turn
+   Bypass off or quit; your previous proxy setting is then put back exactly.
 
-- **Already open?** Steam starts with Windows and Edge keeps running in the background, so a
-  new window would bypass nothing. Bypass says so and offers to restart the app through
-  Bypass; browsers come back with their tabs.
-- **All apps** (the switch under the tiles) turns on the Windows proxy setting, so every app
-  that follows it uses Bypass: Ubisoft Connect, launchers, apps you start yourself. Apps that
-  were already open keep their old connections: Bypass names them; restart them.
-  **Microsoft Store apps** (Store, Xbox, Mail, Netflix...) are isolated by Windows and go
-  offline while All apps is on, unless you allow them once in Settings (Windows asks for
-  administrator permission; Undo, or uninstalling Bypass, puts it back).
-- Steam, Roblox, Firefox and most programs you add use the **Windows proxy setting** too
-  (other apps that follow it go through Bypass meanwhile); Bypass asks you the first time.
-- **Hints** appear on a running app when Bypass can tell what would help, for example the
-  Ubisoft fix when Ubisoft's server is unreachable.
-- **Help** has *Check now* (setup checks plus a connection test to Steam, Roblox and an
-  ordinary site), **Restore Windows proxy settings** if a session was killed, a shareable
-  report (saved in Downloads) and the activity log.
+**Exclusions** (below the switch) open without Bypass: websites, or whole apps. Add what only
+works on your local network, such as a campus or office site. Changes apply at once. Addresses
+on the local network are always left alone, and so is any site Bypass can't verify.
+
+**Settings** has the theme, starting at sign-in, the Ubisoft fix, Microsoft Store apps (Windows
+keeps them offline while a local proxy is on unless you allow it once) and a report to share.
+
+**Developer mode** (in Settings) adds three tabs:
+
+- **Apps**: run one app through Bypass, with options, and see how it is really connecting.
+- **Logs**: every connection and the method it took, live, with a filter.
+- **Diagnose**: test how this network treats a site, and check this PC's setup.
 
 The `bypass` command does the same from a terminal, with a few differences (see README.md, "Windows"):
 `bypass roblox`, `bypass steam`, `bypass chrome`, `bypass on` / `bypass off`.
@@ -160,8 +162,8 @@ Settings are in `%APPDATA%\bypassd\config.json`, logs in
 - **Start Steam through bypass at sign-in:** `bypass autostart steam` replaces Steam's
   own "start with Windows" entry; `bypass autostart --off` (or uninstalling bypass)
   puts the original back. If Steam rewrites its entry, `bypass doctor` says so.
-- **Ubisoft Connect (and Trackmania, Assassin's Creed, ... through it):** the campus network
-  intercepts Ubisoft's main connection (`dmx.upc.ubisoft.com`) and shows its own certificate,
+- **Ubisoft Connect (and Trackmania, Assassin's Creed, ... through it):** some networks
+  intercept Ubisoft's main connection (`dmx.upc.ubisoft.com`) and show their own certificate,
   which Ubisoft Connect rightly refuses ("Demux connection is not set up"). Turn on the relay
   for that one site, once:
 

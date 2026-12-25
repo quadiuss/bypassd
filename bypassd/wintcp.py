@@ -76,10 +76,8 @@ def read_table(family):
     return []
 
 
-def process_name(pid, _cache={}):
-    if pid in _cache:
-        return _cache[pid]
-    name = f"pid {pid}"
+def process_image(pid):
+    """Full path of a process's program, or None. Not cached: Windows reuses process ids."""
     try:
         k32 = ctypes.windll.kernel32
         h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
@@ -88,13 +86,54 @@ def process_name(pid, _cache={}):
                 buf = ctypes.create_unicode_buffer(1024)
                 n = ctypes.c_ulong(len(buf))
                 if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
-                    name = os.path.basename(buf.value)
+                    return buf.value
             finally:
                 k32.CloseHandle(h)
     except (AttributeError, OSError):
         pass
-    _cache[pid] = name
-    return name
+    return None
+
+
+def process_name(pid):
+    path = process_image(pid)
+    return path.replace("/", "\\").rsplit("\\", 1)[-1] if path else f"pid {pid}"
+
+
+# Browser engine processes other apps embed (Teams, WhatsApp, ...): they stand for their parent.
+_EMBEDDED = {"msedgewebview2.exe", "cefsharp.browsersubprocess.exe", "qtwebengineprocess.exe"}
+
+
+def client_pid(rows, client_port, listen_port):
+    """The process at the other end of a loopback connection to our listener."""
+    for st, _la, lp, ra, rp, pid in rows:
+        if lp == client_port and rp == listen_port and ra == "127.0.0.1" and pid:
+            return pid
+    return None
+
+
+def excluded_client(client_port, listen_port, exclusions, rows=None, image=None, parents=None):
+    """The excluded program (its display name) that opened a connection to us, or None."""
+    rows = read_table(AF_INET) if rows is None else rows
+    image = image or process_name
+    pid = client_pid(rows, client_port, listen_port)
+    if not pid:
+        return None
+    exe = image(pid)
+    hit = exclusions.app(exe)
+    if hit or exe.lower() not in _EMBEDDED:
+        return hit
+    if parents is None:
+        from .winlaunch import processes
+        parents = {p: pp for p, pp, _n in processes() or []}
+    for _ in range(4):                          # engine helper -> engine -> the app
+        pid = parents.get(pid)
+        if not pid:
+            return None
+        exe = image(pid)
+        hit = exclusions.app(exe)
+        if hit or exe.lower() not in _EMBEDDED:
+            return hit
+    return None
 
 
 class ConnSnapshot:
@@ -129,8 +168,11 @@ class ConnSnapshot:
                 new.append(f"{time.strftime('%H:%M:%S')}  {self.namer(pid)} ({pid})  "
                            f"{ra}:{rp}  {STATES.get(st, st)}  {tag}")
         if new:
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write("\n".join(new) + "\n")
+            try:
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write("\n".join(new) + "\n")
+            except OSError:
+                pass                    # a full disk must not end the watching
         return new
 
     def _loop(self):

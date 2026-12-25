@@ -4,41 +4,40 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f3f3f3" id="theme-color">
+<meta name="theme-color" content="#f4f5f7" id="theme-color">
 <title>Bypass</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="app.css">
 <script src="app.js" defer></script>
 </head>
 <body>
-<div class="shell">
-  <header class="top">
-    <div class="brand"><img src="icon.svg" alt="" width="20" height="20"><span>Bypass</span></div>
-    <nav class="tabs" aria-label="Sections">
-      <button class="tab" data-view="home" aria-current="page">Home</button>
-      <button class="tab" data-view="settings">Settings</button>
-      <button class="tab" data-view="help">Help<span class="tab-dot" id="help-dot" hidden></span></button>
-    </nav>
-  </header>
-  <main id="main">
-    <section class="view" id="view-home" aria-label="Home">
-      <div id="home-alert"></div>
-      <div id="home-running"></div>
-      <div id="home-apps"></div>
-      <div id="home-all"></div>
-    </section>
-    <section class="view" id="view-settings" hidden aria-label="Settings"></section>
-    <section class="view" id="view-help" hidden aria-label="Help"></section>
-  </main>
-</div>
+<header class="top" id="top"></header>
+<main>
+  <section class="view" id="view-home" aria-label="Home">
+    <div id="home-alert"></div>
+    <div id="home-power"></div>
+    <div id="home-notes"></div>
+    <div id="home-exclude"></div>
+  </section>
+  <section class="view" id="view-apps" hidden aria-label="Apps">
+    <div id="apps-running"></div>
+    <div id="apps-tiles"></div>
+  </section>
+  <section class="view" id="view-logs" hidden aria-label="Logs"></section>
+  <section class="view" id="view-diagnose" hidden aria-label="Diagnose">
+    <div id="diag-site"></div>
+    <div id="diag-pc"></div>
+  </section>
+  <section class="view" id="view-settings" hidden aria-label="Settings"></section>
+</main>
 <div id="setup" class="setup" hidden></div>
 <div id="modal" class="modal-backdrop" hidden></div>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
-<div id="offline" class="offline" hidden>
-  <div class="offline-card">
+<div id="offline" class="gone" hidden>
+  <div>
     <img src="icon.svg" alt="" width="40" height="40">
     <h2>Bypass has closed</h2>
-    <p>Open Bypass again from the Start menu.</p>
+    <p>Open it again from the Start menu.</p>
   </div>
 </div>
 </body>

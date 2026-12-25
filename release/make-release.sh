@@ -20,6 +20,7 @@ ALLOW=(
   etc/bypassd.json install.sh USAGE.md LICENSE pyproject.toml MANIFEST.in
   tests/test_units.py tests/test_cli.py tests/test_integration.py tests/test_windows.py
   tests/test_gui.py tests/test_pkt.py tests/test_relay.py tests/test_hops.py
+  tests/test_race.py tests/test_exclusions.py tests/test_diagnose.py tests/fake_dpi.py
   tests/fake_socks5.py tests/ipv6_echo.py tests/clients
 )
 for f in "${ALLOW[@]}"; do
@@ -27,6 +28,7 @@ for f in "${ALLOW[@]}"; do
   cp -r "$f" "$STAGE/$f"
 done
 cp README.md "$STAGE/README.md"
+mkdir -p "$STAGE/docs" && cp docs/*.md "$STAGE/docs/"
 mkdir -p "$STAGE/release/windows" && cp release/PKGBUILD "$STAGE/release/PKGBUILD"
 cp release/windows/install.ps1 release/windows/bypass.iss release/windows/build-installer.ps1 \
    release/windows/make_icon.py "$STAGE/release/windows/"
