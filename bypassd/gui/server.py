@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .. import __version__, winlaunch
 from . import catalog, checks, desktop, icons
 from .prefs import Prefs
-from .sessions import Manager
+from .sessions import _NICE, Manager
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -156,7 +156,9 @@ class App:
                 out.append({"text": "Ubisoft Connect can't reach its server on this network. The "
                                     "Ubisoft fix solves that.", "action": "relay_on",
                             "label": "Turn on the Ubisoft fix"})
-        around = [a for a in d.get("around") or [] if a.lower() != (d.get("name") or "").lower()]
+        # Only apps people know: services and updaters are in the session's details instead.
+        known = set(_NICE.values())
+        around = [a for a in d.get("around") or [] if a in known and a != d.get("name")]
         if around and d["phase"] != "done":
             names = ", ".join(around[:3]) + (" and others" if len(around) > 3 else "")
             out.append({"text": f"{names} {'was' if len(around) == 1 else 'were'} already open. "
@@ -269,7 +271,7 @@ class App:
             "exclude": self.exclude(),
             "tray": self.tray is not None,
             "nav": self.nav,
-            "prefs": {k: p[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done")},
+            "prefs": {k: p[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done", "store_note_done")},
             "tor_available": checks.tor_available(),
             "leftover_proxy": checks.leftover_proxy(self.sd, self.reg),
             "signin": desktop.signin_get(self.reg) if (IS_WINDOWS or self.reg is not None) else None,
@@ -539,7 +541,7 @@ class App:
         return {"result": r}
 
     def do_prefs(self, b):
-        allowed = {k: b[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done") if k in b}
+        allowed = {k: b[k] for k in ("theme", "developer", "remember_recent", "tor", "first_run_done", "store_note_done") if k in b}
         if allowed.get("tor") and not checks.tor_available():
             return {"error": "Tor isn't installed on this PC."}
         try:

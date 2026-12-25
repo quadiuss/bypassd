@@ -245,13 +245,13 @@ function renderNotes() {
         ? h("button", { class: "btn", disabled: S.jobs.relay.running, onclick: () => ubisoft(true) }, "Fix")
         : iconButton("x", "Dismiss", () => { ui.hideRestart = p.session; renderAll(); })));
     }
-    if (S.store_apps && ["off", "partly"].includes(S.store_apps.status) && !ui.hideStore) {
+    if (S.store_apps && ["off", "partly"].includes(S.store_apps.status) && !S.prefs.store_note_done) {
       notes.push(h("div", { class: "note" }, h("p", {}, "Microsoft Store apps are offline while Bypass is on."),
         h("button", { class: "btn", disabled: S.jobs.store.running, onclick: () => storeApps(true) }, "Fix"),
-        iconButton("x", "Dismiss", () => { ui.hideStore = true; renderAll(); })));
+        iconButton("x", "Dismiss", () => act("prefs", { store_note_done: true }))));
     }
   }
-  region("home-notes", [p.state, p.hints, S.store_apps, S.jobs.store.running, S.jobs.relay.running, ui.hideRestart, ui.hideStore], () => notes.slice(0, 2));
+  region("home-notes", [p.state, p.hints, S.store_apps, S.jobs.store.running, S.jobs.relay.running, ui.hideRestart, S.prefs.store_note_done], () => notes.slice(0, 2));
 }
 
 // ------------------------------------------------------------------ home: exclusions
@@ -284,7 +284,7 @@ function renderExclude() {
         h("div", { class: "add-row" }, ui.addSite ? siteForm() : [
           h("button", { class: "btn plain", onclick: () => { ui.addSite = true; renderExclude(); $("home-exclude").querySelector("input").focus(); } }, icon("plus"), "Website"),
           h("button", { class: "btn plain", onclick: pickApp }, icon("plus"), "App"),
-          x.suggest ? h("button", { class: "btn plain", title: "The name of the network you are on", onclick: () => addSite(x.suggest) }, icon("plus"), x.suggest) : null]))];
+          x.suggest ? h("button", { class: "btn plain", title: "The name of the network you are on", onclick: () => addSite(x.suggest) }, icon("plus"), h("span", { class: "cut" }, x.suggest)) : null]))];
   });
 }
 
@@ -477,7 +477,7 @@ function renderRunning() {
       const t = S.apps.find((a) => a.id === s.app_id || (a.path && a.path === s.path)) || s;
       const open = ui.open.has(s.id), quiet = ["connected", "alternative"].includes(s.state.level);
       return h("div", { class: "session" }, h("div", { class: "item" }, s.hold ? h("span", { class: "tile-ico" }, icon("power")) : appIcon(t),
-        h("div", { class: "what" }, h("div", { class: "name" }, s.name), h("small", {}, h("span", { class: "level " + s.state.level }, s.state.label), quiet ? "" : " " + s.state.detail)),
+        h("div", { class: "what" }, h("div", { class: "name" }, s.name), h("small", {}, h("span", { class: "level " + s.state.level }, s.state.label), quiet ? "" : ". " + s.state.detail)),
         h("button", { class: "btn plain", "aria-expanded": String(open), onclick: () => { open ? ui.open.delete(s.id) : ui.open.add(s.id); renderRunning(); } }, open ? "Less" : "Details"),
         live(s) ? h("button", { class: "btn", disabled: s.state.label === "Stopping", onclick: () => act("stop", { id: s.id }) }, "Stop")
           : h("button", { class: "btn", onclick: () => act("dismiss", { id: s.id }) }, "Dismiss")),

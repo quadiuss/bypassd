@@ -100,6 +100,9 @@ main { max-width: 440px; margin: 0 auto; padding: 0 20px 28px; }
 .item.set .name { white-space: normal; }
 .empty { color: var(--text-2); padding: 14px; }
 .add-row { display: flex; gap: 4px; padding: 6px; border-top: 1px solid var(--line); }
+.add-row .btn { min-width: 0; flex: 0 1 auto; }
+.add-row .btn:not(:last-child), .add-row form .btn { flex: none; }
+.cut { overflow: hidden; text-overflow: ellipsis; }
 .add-row:first-child { border-top: 0; }
 .add-row form { display: flex; gap: 6px; flex: 1; }
 .note { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 14px; border-radius: 12px; background: var(--warn-soft); margin-bottom: 8px; }

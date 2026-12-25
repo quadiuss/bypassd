@@ -8,6 +8,7 @@ DEFAULTS = {
     "remember_recent": True,
     "tor": False,                 # Tor fallback for new sessions
     "first_run_done": False,
+    "store_note_done": False,     # the note about Microsoft Store apps was dismissed
     "recent": [],                 # [{"name", "path", "args", "app_id"}], newest first
     "system_ok": [],              # app keys the user agreed may use the Windows proxy setting
 }
@@ -42,7 +43,7 @@ class Prefs:
                 raise KeyError(k)
             if k == "theme" and v not in ("system", "light", "dark"):
                 raise ValueError("theme")
-            if k in ("remember_recent", "tor", "first_run_done", "developer") and not isinstance(v, bool):
+            if k in ("remember_recent", "tor", "first_run_done", "developer", "store_note_done") and not isinstance(v, bool):
                 raise ValueError(k)
             self.data[k] = v
         if not self.data["remember_recent"]:

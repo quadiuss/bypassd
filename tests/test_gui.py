@@ -513,7 +513,7 @@ def test_hints_for_ubisoft_and_apps_around_bypass(server):
     a, port, token, _ = server
     a.relay_state = lambda: {"sites": [], "status": "off"}
     d = {"name": "All apps", "phase": "running", "failed_hosts": ["dmx.upc.ubisoft.com"],
-         "around": ["Edge", "Chrome"]}
+         "around": ["Edge", "WindowsAzureGuestAgent", "Chrome"]}
     hints = a.hints(d)
     assert hints[0]["action"] == "relay_on"
     assert "Edge, Chrome were already open" in hints[1]["text"] and hints[1]["kind"] == "restart"
