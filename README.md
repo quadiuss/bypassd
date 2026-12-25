@@ -50,6 +50,8 @@ apart](docs/HOW-FILTERING-WORKS.md) explains the ideas.
 One switch, and a list of what to leave alone. Developer mode adds per-app sessions, a live log of
 every connection and the method it took, and the diagnosis above.
 
+<img src="docs/images/diagnose.png" width="620" alt="Developer mode, Diagnose: each step of a connection to example.com with its result"> <img src="docs/images/home.png" width="290" alt="The app: one switch and the exclusions">
+
 Download `Bypass-Setup-<version>.exe` from **Releases**. It isn't code-signed, so SmartScreen warns
 first (More info > Run anyway). Python is included. `bypass-windows.zip` is the portable version.
 
