@@ -737,7 +737,7 @@ class App:
             return
         self.bye_at = None
         win = desktop.open_window(self.window_url(), profile,
-                                  size=(1000, 760) if self.prefs["developer"] else (480, 760))
+                                  size=(1000, 680) if self.prefs["developer"] else (480, 680))
         if win is not None and (self.window is None or self.window.poll() is not None):
             self.window = win
             threading.Thread(target=self._watch_window, args=(win,), daemon=True).start()

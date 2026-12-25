@@ -581,7 +581,7 @@ function renderAll() {
   if ((ui.view === "home" && !S.power.available) || (!dev() && !["home", "settings"].includes(ui.view))) { show("home"); return; }
   const wasDev = ui.wasDev;
   ui.wasDev = dev();
-  if (wasDev !== undefined && wasDev !== ui.wasDev) window.resizeTo(ui.wasDev ? 1000 : 480, 760);
+  if (wasDev !== undefined && wasDev !== ui.wasDev) window.resizeTo(ui.wasDev ? 1000 : 480, 680);
   applyTheme(S.prefs.theme);
   renderTop();
   renderSetup();

@@ -122,8 +122,9 @@ def main(argv=None):
         httpd.shutdown()
         try:
             with open(_instance_file(sd), encoding="utf-8") as fh:
-                if json.load(fh).get("pid") == os.getpid():
-                    os.unlink(_instance_file(sd))
+                mine = json.load(fh).get("pid") == os.getpid()
+            if mine:                        # after closing it: Windows can't delete an open file
+                os.unlink(_instance_file(sd))
         except (OSError, ValueError):
             pass
     return 0

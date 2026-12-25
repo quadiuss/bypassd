@@ -250,9 +250,11 @@ Start-Process $lnk
 $edge = Wait-For 'app window' { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' -and $_.CommandLine -match '--app=' } } 40
 Write-Host "  window process: $($edge[0].Name)"
 Start-Sleep 8
-Screenshot '1-off'
+Screenshot '0-first-run'
 $inst = Get-Content "$env:LOCALAPPDATA\bypassd\gui-instance.json" | ConvertFrom-Json
 $script:base = "http://127.0.0.1:$($inst.port)"; $script:token = $inst.token
+Api 'prefs' @{ first_run_done = $true } | Out-Null; Start-Sleep 3
+Screenshot '1-off'
 Api 'exclude-site' @{ site = 'library.example.edu' } | Out-Null
 Api 'power' @{ on = $true } | Out-Null
 Power 'on' | Out-Null
@@ -322,6 +324,8 @@ if (@($apps).Count -ne 1) { Fail "expected one app process, found $(@($apps).Cou
 & "$app\python\python.exe" -m bypassd.gui --quit
 Start-Sleep 3
 if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'bypassd\\gui-window' }) { Fail "the window stayed open after quit" }
+
+if (Test-Path "$env:LOCALAPPDATA\bypassd\gui-instance.json") { Fail "quit left the instance file" }
 
 Step "Sign-in start: on, with only the icon; quitting restores the setting"
 Start-Process "$app\python\pythonw.exe" -ArgumentList '-m', 'bypassd.gui', '--background' -WorkingDirectory $app
